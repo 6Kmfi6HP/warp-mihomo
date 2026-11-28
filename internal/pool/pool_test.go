@@ -176,7 +176,7 @@ func TestSpecValidation(t *testing.T) {
 		{FrontsH3: 0, ExitsH3: 0, FrontsH2: 0, ExitsH2: 0},
 		{FrontsH3: 1, ExitsH3: 0, FrontsH2: 1, ExitsH2: 1},
 		{FrontsH3: 0, ExitsH3: 1, FrontsH2: 1, ExitsH2: 1},
-		{FrontsH3: 2, ExitsH3: 6, FrontsH2: 1, ExitsH2: 1}, // 8 H3 devices > maxH3PerGen (7)
+		{FrontsH3: 2, ExitsH3: 10, FrontsH2: 1, ExitsH2: 1}, // 15 endpoints with draining fronts and a candidate
 		{FrontsH3: 1, ExitsH3: 1, FrontsH2: 1, ExitsH2: 0},
 	}
 	for _, spec := range bad {
@@ -187,6 +187,7 @@ func TestSpecValidation(t *testing.T) {
 	good := []Spec{
 		{FrontsH3: 2, ExitsH3: 3, FrontsH2: 1, ExitsH2: 1},
 		{FrontsH3: 2, ExitsH3: 5, FrontsH2: 0, ExitsH2: 0},
+		{FrontsH3: 2, ExitsH3: 9, FrontsH2: 0, ExitsH2: 0},
 		{FrontsH3: 0, ExitsH3: 0, FrontsH2: 2, ExitsH2: 4},
 	}
 	for _, spec := range good {
@@ -241,153 +242,6 @@ func TestDistinctPortsAndOverflowBalance(t *testing.T) {
 		if counts[p] != 2 {
 			t.Fatalf("unbalanced port %d count %d in %+v", p, counts[p], counts)
 		}
-	}
-}
-
-func TestRotateKeepsOldGeneration(t *testing.T) {
-	dir := t.TempDir()
-	calls := 0
-	reg := func(name string) (warp.Identity, error) {
-		calls++
-		return warp.Identity{
-			PrivateKey: "priv-" + name,
-			PublicKey:  "pub-" + name,
-			IP:         "172.16.0.2",
-			IPv6:       "2606:4700:110::" + name,
-		}, nil
-	}
-	spec := Spec{FrontsH3: 2, ExitsH3: 3, FrontsH2: 1, ExitsH2: 1}
-	unlock, err := Lock(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer unlock()
-	first, err := Ensure(dir, spec, reg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	next, err := Rotate(dir, spec, reg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if calls != 14 {
-		t.Fatalf("calls %d, want 14", calls)
-	}
-	if next[0].Name != "warp-front-h3-g1-1" || next[2].Name != "warp-front-h2-g1-1" || next[3].Name != "warp-exit-h3-g1-1" || next[6].Name != "warp-exit-h2-g1-1" {
-		t.Fatalf("next %+v", next)
-	}
-	usedPairs := map[string]bool{}
-	usedCreds := map[string]bool{}
-	for _, d := range append(slices.Clone(first), next...) {
-		pair := fmt.Sprintf("%s:%d", d.Server, d.Port)
-		if usedPairs[pair] {
-			t.Fatalf("endpoint %s was reused across generations", pair)
-		}
-		usedPairs[pair] = true
-		if usedCreds[d.PrivateKey] {
-			t.Fatalf("credential %s was reused across generations", d.PrivateKey)
-		}
-		usedCreds[d.PrivateKey] = true
-	}
-
-	pending, err := load(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if activeGeneration(pending) != first[0].Generation {
-		t.Fatalf("unprobed generation %d became active", activeGeneration(pending))
-	}
-	recovered, err := Ensure(dir, spec, reg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if recovered[0].Name != first[0].Name || calls != 14 {
-		t.Fatalf("restart kept the unprobed generation: %+v calls %d", recovered, calls)
-	}
-	next, err = Rotate(dir, spec, reg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if calls != 21 {
-		t.Fatalf("calls %d, want 21", calls)
-	}
-	if err := Activate(dir, next[0].Generation); err != nil {
-		t.Fatal(err)
-	}
-	again, err := Ensure(dir, spec, reg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if again[0].Name != next[0].Name || calls != 21 {
-		t.Fatalf("ensure re-enrolled after activate: %+v calls %d", again, calls)
-	}
-	state, err := load(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, dev := range state.Devices {
-		if dev.Generation != next[0].Generation {
-			t.Fatalf("inactive generation survived restart: %+v", dev)
-		}
-	}
-	exits := []string{first[3].Name, first[4].Name, first[5].Name, first[6].Name}
-	if !GenerationIdle(exits, [][]string{{FrontGroupName(NetworkH3, 0), first[0].Name}}) {
-		t.Fatal("front transport blocked retirement")
-	}
-	if GenerationIdle(exits, [][]string{{PoolName, first[3].Name}}) {
-		t.Fatal("live exit was treated as idle")
-	}
-}
-
-func TestRotateConsecutiveSixH3GenerationsAndZeroEnrollOnExhaustion(t *testing.T) {
-	dir := t.TempDir()
-	calls := 0
-	reg := func(name string) (warp.Identity, error) {
-		calls++
-		return warp.Identity{
-			PrivateKey: "priv-" + name,
-			PublicKey:  "pub-" + name,
-			IP:         "172.16.0.2",
-			IPv6:       "2606:4700:110::" + name,
-		}, nil
-	}
-	spec := Spec{FrontsH3: 3, ExitsH3: 3, FrontsH2: 1, ExitsH2: 1}
-	unlock, err := Lock(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer unlock()
-
-	cur, err := Ensure(dir, spec, reg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for round := range 4 {
-		next, err := Rotate(dir, spec, reg)
-		if err != nil {
-			t.Fatalf("round %d rotate: %v", round, err)
-		}
-		if err := Activate(dir, next[0].Generation); err != nil {
-			t.Fatalf("round %d activate: %v", round, err)
-		}
-		if err := ForgetGeneration(dir, cur[0].Generation); err != nil {
-			t.Fatalf("round %d forget: %v", round, err)
-		}
-		cur = next
-	}
-
-	// Keep active (gen 4) and also stage gen 5 without forgetting gen 4:
-	// 6 + 6 = 12 H3 endpoints used out of 14. Attempting gen 6 must fail before
-	// calling reg() once.
-	if _, err := Rotate(dir, spec, reg); err != nil {
-		t.Fatalf("staging extra generation failed: %v", err)
-	}
-	callsBefore := calls
-	if _, err := Rotate(dir, spec, reg); err == nil {
-		t.Fatal("expected error when 12/14 H3 endpoints are already occupied")
-	}
-	if calls != callsBefore {
-		t.Fatalf("Rotate called reg %d times despite exhausted H3 endpoints", calls-callsBefore)
 	}
 }
 

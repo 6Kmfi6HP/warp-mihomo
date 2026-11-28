@@ -12,7 +12,10 @@
 4. **双协议同池架构与轮换**：
    - 池内部按协议分轨：H3（QUIC + `bbr`）前置组成 `warp-front-h3-pool`（轮换代为 `warp-front-h3-pool-g<N>`），供 H3 出口（使用 `162.159.198.1` / `.2` 搭配不同端口）拨号；H2（`network: h2`）前置组成 `warp-front-h2-pool`（轮换代为 `warp-front-h2-pool-g<N>`），供 H2 出口（使用 `162.159.198.3`–`254` 独立 IP）拨号。
    - 全部 H3 与 H2 出口统一汇入单一 `warp-pool`（`round-robin`）对外负载均衡；目标服务器看到的是出口节点 IP，而非前置节点 IP；同一接入点下 IPv4 仍可能碰撞，IPv6 按设备独立分配。
-   - 当启用 `WARP_ROTATE` 时，后台会定期注册新一代 H3/H2 前置与出口节点、按轨道探测新前置并验证每条启用轨道至少有一个前置与一个出口连通后原子切换 `warp-pool`。TUN 不会被重建，既有连接继续在旧代会话上自然排空；全部空闲或超过排空上限（最长 `5m` 且不超过轮换间隔的一半）后会强制关闭残留连接并清理旧代设备及旧代前置组，确保 H3 端点不会耗尽。
+   - `WARP_ROTATE` 将轮换槽位均匀分布在一个周期内，正常情况下先 H2 后 H3。两轨分别维护进度与退避。后台注册的官方和备用请求都通过 mihomo 带 routing mark 的直连拨号离开 TUN。失败按 `1m → 2m → 5m → 15m → 30m` 退避，以轮换周期为上限，已注册的候选凭证留在内存重试。
+   - 多前置轨先逐个换前置，再逐个换出口。单前置轨把新前置和第一个新出口作为一个微批次，通过探活后一起发布，剩余出口逐个滚动。旧出口始终绑定原来的版本化前置组。每个新前置必须直连通过 HTTP 204 探测，每个新出口必须通过其目标前置组完成端到端 HTTP 204 探测。
+   - 新出口首测通过后加入观察池，原有出口继续承载业务。观察窗口结束后复测成功才替换旧出口。失败时撤回候选，保留旧出口和健康检查。切流后再保存 `devices.json` 和 `mihomo.yaml`，写盘失败时继续使用线上状态。重启以已保存的 `devices.json` 为准，释放残留排空凭证。
+   - 后台独立回收空闲出口。排空窗口为 5 分钟，较短周期取 `WARP_ROTATE` 的一半，最短 1 秒。窗口内连接自然结束。到期后回收任务取消已退场出口的在途拨号并关闭其残留 TCP/UDP 会话，使同轨轮换继续推进。前置和前置组保留到所有依赖它们的出口关闭。默认 H3 的端点峰值为 8 个，包含 5 个活动槽位、最多 2 个仍被旧出口依赖的前置和 1 个候选出口。
 
 ---
 
@@ -97,11 +100,12 @@ docker compose up -d
 | --- | --- | --- |
 | `WARP_DATA` | `/data`（容器内） / `data`（本地） | 状态与配置文件目录 |
 | `WARP_FRONTS_H3` | `2` | H3 前置设备数量（进入 `warp-front-h3-pool`）；与 `WARP_EXITS_H3` 均设为 `0` 可关闭 H3 轨道 |
-| `WARP_EXITS_H3` | `3` | H3 出口设备数量（进入 `warp-pool`）；需满足 `WARP_FRONTS_H3 + WARP_EXITS_H3 <= 7` |
+| `WARP_EXITS_H3` | `3` | H3 出口设备数量（进入 `warp-pool`），需满足 `2 * WARP_FRONTS_H3 + WARP_EXITS_H3 + 1 <= 14` |
 | `WARP_FRONTS_H2` | `1` | H2 前置设备数量（进入 `warp-front-h2-pool`）；与 `WARP_EXITS_H2` 均设为 `0` 可关闭 H2 轨道 |
 | `WARP_EXITS_H2` | `1` | H2 出口设备数量（进入 `warp-pool`），合法范围 `0`–`16`（至少保留一条轨道启用） |
 | `WARP_FALLBACK_REG_URL` | `https://usque-register-server.pages.dev/0906?raw=true` | 备用注册端点（m2c.pages.dev 背后的服务）；官方 API 返回 429 限流时，以模拟浏览器（携带该前端 `Origin`/`Referer`）的 GET 方式注册设备；设为 `off` 关闭备用注册 |
 | `WARP_ROTATE` | `1h` | 自动轮换间隔（Go duration 格式，如 `30m`、`2h`）；设为 `0` 关闭轮换 |
+| `WARP_ROTATE_CANARY` | `15s` | 新出口观察窗口（Go duration 格式），设为 `0` 则首测通过后立即复测 |
 | `WARP_TUN` | `true` | 是否启用 TUN；设为 `0`、`false` 或 `no` 可关闭 |
 | `WARP_DIRECT` | 空 | 逗号分隔的直连绕过列表（支持域名、`.后缀`/`*.后缀`、IP/CIDR），命中后走 `DIRECT` |
 | `WARP_DIRECT_FILE` | `<WARP_DATA>/direct.yaml` | 直连绕过 YAML 配置文件路径；未显式设置时若默认文件存在则自动加载，显式设置时文件必须存在 |
@@ -185,7 +189,7 @@ docker compose logs -f warp-mihomo
 
 ```text
 mihomo ... devices 4 tun true
-rotate every 1h0m0s
+rotate every 1h0m0s (slot spacing 10m0s, canary 15s)
 ```
 
 2. **验证健康检查**：

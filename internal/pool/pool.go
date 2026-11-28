@@ -37,7 +37,6 @@ const (
 
 	maxTrackFronts = 16
 	maxTrackExits  = 16
-	maxH3PerGen    = 7 // 2 H3 IPs * 7 ports = 14 endpoints across active + retiring gen
 )
 
 // masquePorts are the TCP/UDP ports Cloudflare WARP MASQUE endpoints listen on.
@@ -85,6 +84,7 @@ type Registrar func(name string) (warp.Identity, error)
 type fileState struct {
 	Devices          []Device `json:"devices"`
 	ActiveGeneration *int     `json:"activeGeneration,omitempty"`
+	Layout           *Layout  `json:"layout,omitempty"`
 }
 
 // Lock holds the state directory so two processes cannot enroll or run at once.
@@ -118,6 +118,10 @@ func Ensure(dir string, spec Spec, reg Registrar) ([]Device, error) {
 	state, err := load(dir)
 	if err != nil {
 		return nil, err
+	}
+	if state.Layout != nil {
+		layout, err := ensureLayout(dir, state, spec, reg)
+		return layout.Devices, err
 	}
 	gen := activeGeneration(state)
 	kept := make([]Device, 0, len(state.Devices))
@@ -157,82 +161,6 @@ func Ensure(dir string, spec Spec, reg Registrar) ([]Device, error) {
 	return selectGeneration(state.Devices, gen, spec)
 }
 
-// Rotate enrolls a new generation on fresh endpoint addresses without making it
-// active. The caller activates it only after the generation dials successfully.
-// The previous generation stays in the file so its live sessions can finish.
-func Rotate(dir string, spec Spec, reg Registrar) ([]Device, error) {
-	if err := spec.validate(); err != nil {
-		return nil, err
-	}
-	state, err := load(dir)
-	if err != nil {
-		return nil, err
-	}
-	gen := maxGeneration(state.Devices) + 1
-	endpoints, err := newEndpointPool(state.Devices, gen)
-	if err != nil {
-		return nil, err
-	}
-	targets := []struct {
-		role string
-		net  string
-		want int
-	}{
-		{RoleFront, NetworkH3, spec.FrontsH3},
-		{RoleFront, NetworkH2, spec.FrontsH2},
-		{RoleExit, NetworkH3, spec.ExitsH3},
-		{RoleExit, NetworkH2, spec.ExitsH2},
-	}
-	type plannedDevice struct {
-		role    string
-		network string
-		name    string
-		server  string
-		port    int
-	}
-	planned := make([]plannedDevice, 0, spec.FrontsH3+spec.FrontsH2+spec.ExitsH3+spec.ExitsH2)
-	scratch := slices.Clone(state.Devices)
-	for _, t := range targets {
-		for range t.want {
-			name := nextRoleName(scratch, gen, t.role, t.net)
-			server, port, err := endpoints.pickEndpoint(t.net)
-			if err != nil {
-				return nil, err
-			}
-			planned = append(planned, plannedDevice{
-				role:    t.role,
-				network: t.net,
-				name:    name,
-				server:  server,
-				port:    port,
-			})
-			scratch = append(scratch, Device{
-				Role:       t.role,
-				Network:    t.net,
-				Name:       name,
-				Generation: gen,
-				Server:     server,
-				Port:       port,
-			})
-		}
-	}
-	for _, p := range planned {
-		id, err := reg(p.name)
-		if err != nil {
-			return nil, fmt.Errorf("enroll %s: %w", p.name, err)
-		}
-		dev, err := buildDevice(p.role, p.network, p.name, gen, id, p.server, p.port)
-		if err != nil {
-			return nil, err
-		}
-		state.Devices = append(state.Devices, dev)
-	}
-	if err := save(dir, state); err != nil {
-		return nil, err
-	}
-	return selectGeneration(state.Devices, gen, spec)
-}
-
 func (s Spec) validate() error {
 	if err := validateTrack("h3", s.FrontsH3, s.ExitsH3); err != nil {
 		return err
@@ -240,8 +168,8 @@ func (s Spec) validate() error {
 	if err := validateTrack("h2", s.FrontsH2, s.ExitsH2); err != nil {
 		return err
 	}
-	if s.FrontsH3+s.ExitsH3 > maxH3PerGen {
-		return fmt.Errorf("h3 fronts+exits must be <= %d so active and rotating generations fit %d H3 endpoints, got %d", maxH3PerGen, len(h3Octets)*len(masquePorts), s.FrontsH3+s.ExitsH3)
+	if needed, available := 2*s.FrontsH3+s.ExitsH3+1, len(h3Octets)*len(masquePorts); needed > available {
+		return fmt.Errorf("h3 requires %d endpoints for active devices, draining fronts and one new exit, have %d", needed, available)
 	}
 	if s.ExitsH3+s.ExitsH2 == 0 {
 		return errors.New("at least one protocol track (h3 or h2) must be enabled")
@@ -635,18 +563,6 @@ func (p Plan) Exits() []Device {
 	return out
 }
 
-// FrontGroupNames returns the generation-scoped front pool names present in the plan.
-func (p Plan) FrontGroupNames() []string {
-	var names []string
-	if len(p.FrontsH3) > 0 {
-		names = append(names, FrontGroupName(NetworkH3, p.Gen))
-	}
-	if len(p.FrontsH2) > 0 {
-		names = append(names, FrontGroupName(NetworkH2, p.Gen))
-	}
-	return names
-}
-
 // SplitPlan groups a single generation's devices by protocol track and role and
 // verifies every enabled track has at least one front and one exit.
 func SplitPlan(devices []Device) (Plan, error) {
@@ -741,43 +657,6 @@ func selectGeneration(devices []Device, gen int, spec Spec) ([]Device, error) {
 	return selected, nil
 }
 
-// GenerationIdle reports whether none of the names appear in live connection chains.
-// Pass the generation's exit names. A front-only chain is the exit transport, not
-// a consumer, and must not keep the generation alive. An exit is busy while any
-// consumer chain names it; its front stays up until those exits are closed.
-func GenerationIdle(names []string, chains [][]string) bool {
-	busy := map[string]struct{}{}
-	for _, chain := range chains {
-		for _, name := range chain {
-			busy[name] = struct{}{}
-		}
-	}
-	for _, name := range names {
-		if _, ok := busy[name]; ok {
-			return false
-		}
-	}
-	return true
-}
-
-func ForgetGeneration(dir string, gen int) error {
-	state, err := load(dir)
-	if err != nil {
-		return err
-	}
-	if activeGeneration(state) == gen {
-		return fmt.Errorf("refusing to forget the active generation %d", gen)
-	}
-	kept := make([]Device, 0, len(state.Devices))
-	for _, d := range state.Devices {
-		if d.Generation != gen {
-			kept = append(kept, d)
-		}
-	}
-	state.Devices = kept
-	return save(dir, state)
-}
-
 func statePath(dir string) string {
 	return filepath.Join(dir, "devices.json")
 }
@@ -802,27 +681,31 @@ func load(dir string) (fileState, error) {
 	return state, nil
 }
 
-func Activate(dir string, gen int) error {
-	state, err := load(dir)
-	if err != nil {
-		return err
-	}
-	state.ActiveGeneration = &gen
-	return save(dir, state)
-}
-
 func save(dir string, state fileState) error {
 	raw, err := json.MarshalIndent(state, "", "  ")
 	if err != nil {
 		return err
 	}
 	raw = append(raw, '\n')
-	path := statePath(dir)
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+	return WriteConfig(statePath(dir), raw)
+}
+
+// WriteConfig replaces the previous complete file with an atomic rename.
+func WriteConfig(path string, raw []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	defer os.Remove(tmp.Name())
+	_, writeErr := tmp.Write(raw)
+	if writeErr == nil {
+		writeErr = tmp.Sync()
+	}
+	closeErr := tmp.Close()
+	if err := errors.Join(writeErr, closeErr); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
 }
 
 // ValidateAddr parses ip:port for sanity in tests/logging.

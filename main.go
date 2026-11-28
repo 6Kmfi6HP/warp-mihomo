@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -14,10 +15,11 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/metacubex/mihomo/component/dialer"
+	"github.com/metacubex/mihomo/component/resolver"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/hub"
 	"github.com/metacubex/mihomo/hub/executor"
-	"github.com/metacubex/mihomo/tunnel/statistic"
 
 	"warp-mihomo/internal/buildinfo"
 	"warp-mihomo/internal/health"
@@ -96,38 +98,70 @@ func run(args []string) error {
 		return err
 	}
 	defer unlock()
-	devices, err := pool.Ensure(opts.data, opts.spec(), enrollOne)
-	if err != nil {
-		return err
-	}
-	raw, err := pool.YAMLWithDirect(devices, opts.tun, direct)
-	if err != nil {
-		return err
-	}
-	path := filepath.Join(opts.data, "mihomo.yaml")
-	if err := os.WriteFile(path, raw, 0o600); err != nil {
-		return err
-	}
-	C.SetHomeDir(opts.data)
-	fmt.Fprintf(os.Stderr, "mihomo %s devices %d (h3: %d fronts/%d exits, h2: %d fronts/%d exits) tun %t\n", C.Version, len(devices), opts.frontsH3, opts.exitsH3, opts.frontsH2, opts.exitsH2, opts.tun)
-	if len(direct.Domains) > 0 || len(direct.CIDRs) > 0 || len(direct.Rules) > 0 {
-		fmt.Fprintf(os.Stderr, "direct bypass: %d domains, %d cidrs, %d rules\n", len(direct.Domains), len(direct.CIDRs), len(direct.Rules))
-	}
-	if err := hub.Parse(raw); err != nil {
-		return err
-	}
-	defer executor.Shutdown()
 	interval, err := rotateEvery()
 	if err != nil {
 		return err
 	}
+	canary, err := rotationCanary()
+	if err != nil {
+		return err
+	}
+	layout, err := pool.EnsureLayout(opts.data, opts.spec(), enrollOne)
+	if err != nil {
+		return err
+	}
+	raw, err := layout.YAML(opts.tun, direct)
+	if err != nil {
+		return err
+	}
+	path := filepath.Join(opts.data, "mihomo.yaml")
+	C.SetHomeDir(opts.data)
+	fmt.Fprintf(os.Stderr, "mihomo %s devices %d (h3: %d fronts/%d exits, h2: %d fronts/%d exits) tun %t\n", C.Version, len(layout.Devices), opts.frontsH3, opts.exitsH3, opts.frontsH2, opts.exitsH2, opts.tun)
+	if len(direct.Domains) > 0 || len(direct.CIDRs) > 0 || len(direct.Rules) > 0 {
+		fmt.Fprintf(os.Stderr, "direct bypass: %d domains, %d cidrs, %d rules\n", len(direct.Domains), len(direct.CIDRs), len(direct.Rules))
+	}
+	cfg, err := executor.ParseWithBytes(raw)
+	if err != nil {
+		return err
+	}
+	runtime, err := reload.Configure(cfg, raw, layout)
+	if err != nil {
+		return err
+	}
+	hub.ApplyConfig(cfg)
+	defer executor.Shutdown()
+	if err := pool.WriteConfig(path, raw); err != nil {
+		fmt.Fprintf(os.Stderr, "write live mihomo.yaml: %v\n", err)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	var workers sync.WaitGroup
+	defer func() {
+		cancel()
+		workers.Wait()
+	}()
 	if interval > 0 {
-		go rotateLoop(ctx, opts, interval, devices, direct)
+		client := http.DefaultClient
+		if opts.tun {
+			client = markedRegistrationClient(func(ctx context.Context, network, address string, mark int) (net.Conn, error) {
+				return dialer.DialContext(ctx, network, address, dialer.WithRoutingMark(mark), dialer.WithResolver(resolver.ProxyServerHostResolver))
+			})
+			defer client.CloseIdleConnections()
+		}
+		r := &rotation{
+			layout: layout, inventory: layout.Clone(), nextID: layout.NextGeneration(),
+			data: opts.data, tun: opts.tun, direct: direct, canary: canary, runtime: runtime,
+			register: func(ctx context.Context, name string) (warp.Identity, error) {
+				return registerOnce(ctx, client, fallbackRegURL, name)
+			},
+			probe: reload.ProbeNode,
+		}
+		workers.Add(2)
+		go func() { defer workers.Done(); r.run(ctx, interval) }()
+		go func() { defer workers.Done(); r.reapLoop(ctx, interval) }()
 	}
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sig)
 	<-sig
 	return nil
 }
@@ -167,6 +201,27 @@ var (
 // fallbackRegURL is set from -fallback-reg-url / WARP_FALLBACK_REG_URL.
 // Empty disables the fallback.
 var fallbackRegURL = warp.DefaultFallbackRegURL
+
+func markedRegistrationClient(dial func(context.Context, string, string, int) (net.Conn, error)) *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
+	transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		return dial(ctx, network, address, int(dialer.DefaultRoutingMark.Load()))
+	}
+	return &http.Client{Transport: transport}
+}
+
+func registerOnce(ctx context.Context, client *http.Client, fallback, name string) (warp.Identity, error) {
+	id, err := warp.RegisterWithClient(ctx, client, name)
+	if err == nil || fallback == "" || !strings.Contains(err.Error(), "cloudflare 429") {
+		return id, err
+	}
+	id, fallbackErr := warp.RegisterFallbackWithClient(ctx, client, fallback, name)
+	if fallbackErr != nil {
+		return id, fmt.Errorf("%w (fallback: %v)", err, fallbackErr)
+	}
+	return id, nil
+}
 
 func enrollOne(name string) (warp.Identity, error) {
 	enrollMu.Lock()
@@ -268,19 +323,6 @@ func getenvBool(key string, fallback bool) bool {
 	}
 }
 
-const (
-	defaultDrainTimeout = 5 * time.Minute
-	defaultReapInterval = 15 * time.Second
-	defaultRetryDelay   = time.Minute
-)
-
-type retiredGen struct {
-	gen       int
-	names     []string
-	exits     []string
-	retiredAt time.Time
-}
-
 func rotateEvery() (time.Duration, error) {
 	switch v := os.Getenv("WARP_ROTATE"); v {
 	case "":
@@ -297,291 +339,4 @@ func rotateEvery() (time.Duration, error) {
 		}
 		return d, nil
 	}
-}
-
-func drainTimeout(interval time.Duration) time.Duration {
-	if interval <= 0 {
-		return defaultDrainTimeout
-	}
-	if half := interval / 2; half < defaultDrainTimeout {
-		if half < time.Second {
-			return time.Second
-		}
-		return half
-	}
-	return defaultDrainTimeout
-}
-
-func reapInterval(drain time.Duration) time.Duration {
-	if third := drain / 3; third < defaultReapInterval {
-		if third < time.Second {
-			return time.Second
-		}
-		return third
-	}
-	return defaultReapInterval
-}
-
-func rotateRetryDelay(interval time.Duration) time.Duration {
-	if interval <= 0 {
-		return 0
-	}
-	if half := interval / 2; half < defaultRetryDelay {
-		if half < time.Second {
-			return time.Second
-		}
-		return half
-	}
-	return defaultRetryDelay
-}
-
-func rotateLoop(ctx context.Context, opts runOptions, interval time.Duration, current []pool.Device, direct pool.DirectRules) {
-	drain := drainTimeout(interval)
-	tick := time.NewTicker(interval)
-	reap := time.NewTicker(reapInterval(drain))
-	defer tick.Stop()
-	defer reap.Stop()
-
-	var retryTimer *time.Timer
-	var retryC <-chan time.Time
-	stopRetry := func() {
-		if retryTimer != nil {
-			retryTimer.Stop()
-			retryTimer = nil
-			retryC = nil
-		}
-	}
-	defer stopRetry()
-	scheduleRetry := func() {
-		delay := rotateRetryDelay(interval)
-		if delay <= 0 {
-			return
-		}
-		stopRetry()
-		retryTimer = time.NewTimer(delay)
-		retryC = retryTimer.C
-	}
-
-	var retired []retiredGen
-	tryRotate := func() {
-		stopRetry()
-		// H3 endpoints only fit active + one retiring generation; finish any
-		// older draining generation before enrolling the next one.
-		retired = forceReapRetired(opts.data, retired)
-		if len(retired) > 0 {
-			fmt.Fprintf(os.Stderr, "rotate: %d retired generation(s) still present, retrying\n", len(retired))
-			scheduleRetry()
-			return
-		}
-		next, hold, err := rotateOnce(opts, current, direct)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "rotate: %v\n", err)
-			scheduleRetry()
-			return
-		}
-		current = next
-		if hold != nil {
-			retired = append(retired, *hold)
-		}
-	}
-
-	fmt.Fprintf(os.Stderr, "rotate every %s (drain timeout %s)\n", interval, drain)
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-tick.C:
-			tryRotate()
-		case <-retryC:
-			tryRotate()
-		case <-reap.C:
-			retired = reapRetired(opts.data, retired, drain, time.Now())
-		}
-	}
-}
-
-func rotateOnce(opts runOptions, current []pool.Device, direct pool.DirectRules) ([]pool.Device, *retiredGen, error) {
-	next, err := pool.Rotate(opts.data, opts.spec(), enrollOne)
-	if err != nil {
-		return nil, nil, err
-	}
-	raw, err := pool.YAMLWithDirect(next, opts.tun, direct)
-	if err != nil {
-		return nil, nil, rollback(opts.data, current, next, err)
-	}
-	cfg, restore, err := reload.Prepare(raw)
-	if err != nil {
-		return nil, nil, rollback(opts.data, current, next, err)
-	}
-	plan, err := pool.SplitPlan(next)
-	if err != nil {
-		restore()
-		return nil, nil, rollback(opts.data, current, next, err)
-	}
-	if err := reload.ProbeTracks(cfg, buildProbeTracks(plan)); err != nil {
-		restore()
-		return nil, nil, rollback(opts.data, current, next, err)
-	}
-	if err := pool.Activate(opts.data, plan.Gen); err != nil {
-		restore()
-		return nil, nil, rollback(opts.data, current, next, err)
-	}
-	if err := reload.Promote(cfg); err != nil {
-		restore()
-		return nil, nil, rollback(opts.data, current, next, err)
-	}
-	if err := os.WriteFile(filepath.Join(opts.data, "mihomo.yaml"), raw, 0o600); err != nil {
-		fmt.Fprintf(os.Stderr, "rotate: wrote live proxies but not mihomo.yaml: %v\n", err)
-	}
-	oldPlan, _ := pool.SplitPlan(current)
-	oldGen := oldPlan.Gen
-	oldGroupNames := oldPlan.FrontGroupNames()
-	old := make([]string, 0, len(current)+len(oldGroupNames))
-	oldExits := make([]string, 0, len(current))
-	for i, dev := range current {
-		old = append(old, dev.Name)
-		if dev.Role == pool.RoleExit {
-			oldExits = append(oldExits, dev.Name)
-		}
-		nxt := next[min(i, len(next)-1)]
-		fmt.Fprintf(os.Stderr, "rotate %s %s -> %s %s\n", dev.Name, net.JoinHostPort(dev.Server, strconv.Itoa(dev.Port)), nxt.Name, net.JoinHostPort(nxt.Server, strconv.Itoa(nxt.Port)))
-	}
-	old = append(old, oldGroupNames...)
-	fmt.Fprintf(os.Stderr, "rotate generation %d serving, generation %d draining\n", plan.Gen, oldGen)
-	return next, &retiredGen{gen: oldGen, names: old, exits: oldExits, retiredAt: time.Now()}, nil
-}
-
-func buildProbeTracks(plan pool.Plan) []reload.ProbeTrack {
-	var tracks []reload.ProbeTrack
-	if len(plan.FrontsH3) > 0 {
-		tracks = append(tracks, reload.ProbeTrack{
-			Name:   pool.NetworkH3,
-			Fronts: deviceNames(plan.FrontsH3),
-			Exits:  deviceNames(plan.ExitsH3),
-		})
-	}
-	if len(plan.FrontsH2) > 0 {
-		tracks = append(tracks, reload.ProbeTrack{
-			Name:   pool.NetworkH2,
-			Fronts: deviceNames(plan.FrontsH2),
-			Exits:  deviceNames(plan.ExitsH2),
-		})
-	}
-	return tracks
-}
-
-func deviceNames(devices []pool.Device) []string {
-	names := make([]string, len(devices))
-	for i, d := range devices {
-		names[i] = d.Name
-	}
-	return names
-}
-
-func rollback(data string, current, failed []pool.Device, cause error) error {
-	if len(current) == 0 || len(failed) == 0 {
-		return cause
-	}
-	if err := pool.Activate(data, current[0].Generation); err != nil {
-		return fmt.Errorf("%w (restore generation: %v)", cause, err)
-	}
-	if err := pool.ForgetGeneration(data, failed[0].Generation); err != nil {
-		return fmt.Errorf("%w (forget failed generation: %v)", cause, err)
-	}
-	return cause
-}
-
-func reapRetired(data string, retired []retiredGen, drain time.Duration, now time.Time) []retiredGen {
-	return reapRetiredWith(data, retired, drain, now, false, liveChains(), closeGenerationConns, reload.Drop, pool.ForgetGeneration)
-}
-
-func forceReapRetired(data string, retired []retiredGen) []retiredGen {
-	return reapRetiredWith(data, retired, 0, time.Time{}, true, liveChains(), closeGenerationConns, reload.Drop, pool.ForgetGeneration)
-}
-
-func reapRetiredWith(
-	data string,
-	retired []retiredGen,
-	drain time.Duration,
-	now time.Time,
-	force bool,
-	chains [][]string,
-	closeConns func([]string) int,
-	dropProxies func([]string),
-	forgetGen func(string, int) error,
-) []retiredGen {
-	if len(retired) == 0 {
-		return retired
-	}
-	kept := retired[:0]
-	for _, hold := range retired {
-		idle := pool.GenerationIdle(hold.exits, chains)
-		expired := force || (drain > 0 && !hold.retiredAt.IsZero() && now.Sub(hold.retiredAt) >= drain)
-		if !idle && !expired {
-			kept = append(kept, hold)
-			continue
-		}
-		if !idle {
-			closed := closeConns(hold.names)
-			fmt.Fprintf(os.Stderr, "rotate: force-closing generation %d after drain (closed %d connections)\n", hold.gen, closed)
-		}
-		dropProxies(hold.names)
-		if err := forgetGen(data, hold.gen); err != nil {
-			fmt.Fprintf(os.Stderr, "rotate: forget generation %d: %v\n", hold.gen, err)
-			kept = append(kept, hold)
-			continue
-		}
-		if idle {
-			fmt.Fprintf(os.Stderr, "rotate: closed idle generation %d\n", hold.gen)
-		} else {
-			fmt.Fprintf(os.Stderr, "rotate: closed generation %d after drain timeout\n", hold.gen)
-		}
-	}
-	return kept
-}
-
-func closeGenerationConns(names []string) int {
-	snap := statistic.DefaultManager.Snapshot()
-	if snap == nil {
-		return 0
-	}
-	target := make(map[string]struct{}, len(names))
-	for _, name := range names {
-		target[name] = struct{}{}
-	}
-	closed := 0
-	for _, conn := range snap.Connections {
-		if conn == nil || !chainMatches(conn.Chain, target) {
-			continue
-		}
-		if tracker := statistic.DefaultManager.Get(conn.UUID.String()); tracker != nil {
-			_ = tracker.Close()
-			closed++
-		}
-	}
-	return closed
-}
-
-func chainMatches(chain []string, target map[string]struct{}) bool {
-	for _, name := range chain {
-		if _, ok := target[name]; ok {
-			return true
-		}
-	}
-	return false
-}
-
-func liveChains() [][]string {
-	snap := statistic.DefaultManager.Snapshot()
-	if snap == nil {
-		return nil
-	}
-	out := make([][]string, 0, len(snap.Connections))
-	for _, conn := range snap.Connections {
-		if conn == nil {
-			continue
-		}
-		out = append(out, append([]string(nil), conn.Chain...))
-	}
-	return out
 }

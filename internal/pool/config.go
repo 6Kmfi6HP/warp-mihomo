@@ -22,13 +22,15 @@ func YAML(devices []Device, tun bool) ([]byte, error) {
 // marks its own dials so the fronts and DIRECT dials still leave through the
 // container NIC.
 func YAMLWithDirect(devices []Device, tun bool, direct DirectRules) ([]byte, error) {
-	plan, err := SplitPlan(devices)
+	layout, err := NewLayout(devices)
 	if err != nil {
 		return nil, err
 	}
-	frontH3Group := FrontGroupName(NetworkH3, plan.Gen)
-	frontH2Group := FrontGroupName(NetworkH2, plan.Gen)
+	return layout.YAML(tun, direct)
+}
 
+// YAML renders the committed layout, including any front pools still used by active exits.
+func (layout Layout) YAML(tun bool, direct DirectRules) ([]byte, error) {
 	var b strings.Builder
 	b.WriteString("allow-lan: false\n")
 	b.WriteString("mode: rule\n")
@@ -73,35 +75,17 @@ func YAMLWithDirect(devices []Device, tun bool, direct DirectRules) ([]byte, err
 	b.WriteString("    - 1.1.1.1\n")
 	b.WriteString("\n")
 	b.WriteString("proxies:\n")
-	for _, d := range plan.FrontsH3 {
-		if err := writeProxy(&b, d, ""); err != nil {
-			return nil, err
-		}
-	}
-	for _, d := range plan.FrontsH2 {
-		if err := writeProxy(&b, d, ""); err != nil {
-			return nil, err
-		}
-	}
-	for _, d := range plan.ExitsH3 {
-		if err := writeProxy(&b, d, frontH3Group); err != nil {
-			return nil, err
-		}
-	}
-	for _, d := range plan.ExitsH2 {
-		if err := writeProxy(&b, d, frontH2Group); err != nil {
+	for _, d := range layout.Devices {
+		if err := writeProxy(&b, d, layout.Exits[d.Name]); err != nil {
 			return nil, err
 		}
 	}
 	b.WriteString("\n")
 	b.WriteString("proxy-groups:\n")
-	if len(plan.FrontsH3) > 0 {
-		writeLoadBalanceGroup(&b, frontH3Group, false, plan.FrontsH3)
+	for _, group := range layout.GroupNames() {
+		writeLoadBalanceGroup(&b, group, false, layout.FrontPools[group])
 	}
-	if len(plan.FrontsH2) > 0 {
-		writeLoadBalanceGroup(&b, frontH2Group, false, plan.FrontsH2)
-	}
-	writeLoadBalanceGroup(&b, PoolName, false, plan.Exits())
+	writeLoadBalanceGroup(&b, PoolName, false, layout.ExitNames())
 	b.WriteString("\n")
 	if tun || len(direct.Domains) > 0 {
 		b.WriteString("rule-providers:\n")
@@ -150,7 +134,7 @@ func YAMLWithDirect(devices []Device, tun bool, direct DirectRules) ([]byte, err
 	return []byte(b.String()), nil
 }
 
-func writeLoadBalanceGroup(b *strings.Builder, name string, lazy bool, members []Device) {
+func writeLoadBalanceGroup(b *strings.Builder, name string, lazy bool, members []string) {
 	b.WriteString("  - name: " + name + "\n")
 	b.WriteString("    type: load-balance\n")
 	b.WriteString("    strategy: round-robin\n")
@@ -160,8 +144,8 @@ func writeLoadBalanceGroup(b *strings.Builder, name string, lazy bool, members [
 	b.WriteString("    interval: 60\n")
 	b.WriteString("    timeout: 5000\n")
 	b.WriteString("    proxies:\n")
-	for _, d := range members {
-		b.WriteString("      - " + d.Name + "\n")
+	for _, name := range members {
+		b.WriteString("      - " + name + "\n")
 	}
 }
 

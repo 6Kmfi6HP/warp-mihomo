@@ -68,6 +68,11 @@ func TOSTimestamp(now time.Time) string {
 
 // Register enrolls one MASQUE device. name is stored on the Cloudflare account.
 func Register(ctx context.Context, name string) (Identity, error) {
+	return RegisterWithClient(ctx, http.DefaultClient, name)
+}
+
+// RegisterWithClient enrolls using the caller's HTTP transport.
+func RegisterWithClient(ctx context.Context, client *http.Client, name string) (Identity, error) {
 	wg := make([]byte, 32)
 	serial := make([]byte, 8)
 	if _, err := rand.Read(wg); err != nil {
@@ -91,7 +96,7 @@ func Register(ctx context.Context, name string) (Identity, error) {
 	if err != nil {
 		return Identity{}, err
 	}
-	acc, err := cf(ctx, http.MethodPost, "/reg", "", body)
+	acc, err := cf(ctx, client, http.MethodPost, "/reg", "", body)
 	if err != nil {
 		return Identity{}, err
 	}
@@ -120,7 +125,7 @@ func Register(ctx context.Context, name string) (Identity, error) {
 	if err != nil {
 		return Identity{}, err
 	}
-	enrolled, err := cf(ctx, http.MethodPatch, "/reg/"+acc.ID, acc.Token, patch)
+	enrolled, err := cf(ctx, client, http.MethodPatch, "/reg/"+acc.ID, acc.Token, patch)
 	if err != nil {
 		return Identity{}, err
 	}
@@ -173,7 +178,7 @@ func pemBody(pem string) (string, error) {
 	return s, nil
 }
 
-func cf(ctx context.Context, method, path, token string, body []byte) (account, error) {
+func cf(ctx context.Context, client *http.Client, method, path, token string, body []byte) (account, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, method, api+path, bytes.NewReader(body))
@@ -186,7 +191,7 @@ func cf(ctx context.Context, method, path, token string, body []byte) (account, 
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
-	res, err := http.DefaultClient.Do(req)
+	res, err := client.Do(req)
 	if err != nil {
 		return account{}, err
 	}

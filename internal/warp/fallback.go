@@ -46,6 +46,11 @@ type fallbackResponse struct {
 // source website rather than by key. name is accepted for call-site parity
 // with Register, but the remote service names the device itself.
 func RegisterFallback(ctx context.Context, url, name string) (Identity, error) {
+	return RegisterFallbackWithClient(ctx, http.DefaultClient, url, name)
+}
+
+// RegisterFallbackWithClient uses the same transport policy as RegisterWithClient.
+func RegisterFallbackWithClient(ctx context.Context, client *http.Client, url, name string) (Identity, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
@@ -55,7 +60,7 @@ func RegisterFallback(ctx context.Context, url, name string) (Identity, error) {
 	for k, v := range browserHeaders {
 		req.Header.Set(k, v)
 	}
-	res, err := http.DefaultClient.Do(req)
+	res, err := client.Do(req)
 	if err != nil {
 		return Identity{}, err
 	}

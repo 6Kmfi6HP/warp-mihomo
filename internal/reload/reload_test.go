@@ -8,202 +8,245 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"errors"
-	"strings"
-	"sync/atomic"
+	"net"
+	"slices"
 	"testing"
 	"time"
 
+	"github.com/metacubex/mihomo/adapter"
+	"github.com/metacubex/mihomo/adapter/outbound"
+	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/component/dialer"
-	"github.com/metacubex/mihomo/component/resolver"
 	"github.com/metacubex/mihomo/config"
 	C "github.com/metacubex/mihomo/constant"
+	P "github.com/metacubex/mihomo/constant/provider"
+	_ "github.com/metacubex/mihomo/hub/executor"
 	"github.com/metacubex/mihomo/tunnel"
 
 	"warp-mihomo/internal/pool"
 )
 
-func TestPrepareKeepsPoolUntilPromote(t *testing.T) {
-	C.SetHomeDir(t.TempDir())
-	first := mustYAML(t, 0,
-		[]deviceSpec{
-			{pool.NetworkH3, "warp-front-h3-1", "162.159.198.1", 4443},
-			{pool.NetworkH3, "warp-front-h3-2", "162.159.198.2", 8443},
-			{pool.NetworkH2, "warp-front-h2-1", "162.159.198.10", 500},
-		},
-		[]deviceSpec{
-			{pool.NetworkH3, "warp-exit-h3-1", "162.159.198.1", 1701},
-			{pool.NetworkH2, "warp-exit-h2-1", "162.159.198.11", 8095},
-		},
-	)
-	cfg, restore, err := Prepare(first)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if restore != nil {
-		defer restore()
-	}
-	if err := Promote(cfg); err != nil {
-		t.Fatal(err)
-	}
-	before := tunnel.Proxies()[pool.PoolName]
-	beforeH3Pool := tunnel.Proxies()[pool.FrontGroupName(pool.NetworkH3, 0)]
-	beforeH2Pool := tunnel.Proxies()[pool.FrontGroupName(pool.NetworkH2, 0)]
-	if beforeH3Pool == nil || beforeH2Pool == nil {
-		t.Fatal("missing initial front pools")
-	}
-	next := mustYAML(t, 1,
-		[]deviceSpec{
-			{pool.NetworkH3, "warp-front-h3-g1-1", "162.159.198.1", 4500},
-			{pool.NetworkH3, "warp-front-h3-g1-2", "162.159.198.2", 443},
-			{pool.NetworkH2, "warp-front-h2-g1-1", "162.159.198.40", 8443},
-		},
-		[]deviceSpec{
-			{pool.NetworkH3, "warp-exit-h3-g1-1", "162.159.198.2", 500},
-			{pool.NetworkH2, "warp-exit-h2-g1-1", "162.159.198.41", 4500},
-		},
-	)
-	cfg, restore, err = Prepare(next)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if tunnel.Proxies()[pool.PoolName] != before {
-		t.Fatal("prepare replaced the live pool")
-	}
-	if tunnel.Proxies()[pool.FrontGroupName(pool.NetworkH3, 0)] != beforeH3Pool || tunnel.Proxies()[pool.FrontGroupName(pool.NetworkH2, 0)] != beforeH2Pool {
-		t.Fatal("prepare replaced the old front pools")
-	}
-	if _, ok := tunnel.Proxies()[pool.FrontGroupName(pool.NetworkH3, 1)]; !ok {
-		t.Fatal("new h3 front pool was not staged")
-	}
-	if _, ok := tunnel.Proxies()[pool.FrontGroupName(pool.NetworkH2, 1)]; !ok {
-		t.Fatal("new h2 front pool was not staged")
-	}
-	if got := tunnel.Proxies()["warp-exit-h2-g1-1"].Addr(); got != "162.159.198.41:4500" {
-		t.Fatalf("staged exit addr %s", got)
-	}
-	// Verify staged exit proxies are wired to tunnel.Tunnel so dialer-proxy
-	// lookup succeeds instead of failing with a nil proxydialer.Tunnel.
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-	_, dialErr := tunnel.Proxies()["warp-exit-h3-g1-1"].DialContext(ctx, &C.Metadata{
-		NetWork: C.TCP,
-		Host:    "127.0.0.1",
-		DstPort: 1,
-	})
-	cancel()
-	if dialErr != nil && strings.Contains(dialErr.Error(), "proxydialer.Tunnel") {
-		t.Fatalf("staged exit missing tunnel wiring: %v", dialErr)
-	}
-	if err := Promote(cfg); err != nil {
-		t.Fatal(err)
-	}
-	restore = nil
-	if tunnel.Proxies()[pool.PoolName] == before {
-		t.Fatal("promote left the old pool in place")
-	}
-	if tunnel.Proxies()["warp-exit-h2-1"].Addr() != "162.159.198.11:8095" {
-		t.Fatal("old exit was removed while it should stay reachable")
-	}
-	if tunnel.Proxies()[pool.FrontGroupName(pool.NetworkH3, 0)] != beforeH3Pool || tunnel.Proxies()[pool.FrontGroupName(pool.NetworkH2, 0)] != beforeH2Pool {
-		t.Fatal("old front pools were removed while old exits should stay reachable")
-	}
-	Drop([]string{
-		"warp-exit-h3-1", "warp-exit-h2-1",
-		"warp-front-h3-1", "warp-front-h3-2", "warp-front-h2-1",
-		pool.FrontGroupName(pool.NetworkH3, 0),
-		pool.FrontGroupName(pool.NetworkH2, 0),
-	})
-	if _, ok := tunnel.Proxies()[pool.FrontGroupName(pool.NetworkH3, 0)]; ok {
-		t.Fatal("old h3 front pool survived Drop")
-	}
-	if _, ok := tunnel.Proxies()[pool.FrontGroupName(pool.NetworkH2, 0)]; ok {
-		t.Fatal("old h2 front pool survived Drop")
-	}
-	if _, ok := tunnel.Proxies()[pool.FrontGroupName(pool.NetworkH3, 1)]; !ok {
-		t.Fatal("new h3 front pool was removed by Drop")
-	}
-	if _, ok := tunnel.Proxies()[pool.FrontGroupName(pool.NetworkH2, 1)]; !ok {
-		t.Fatal("new h2 front pool was removed by Drop")
-	}
-	Drop([]string{
-		pool.PoolName,
-		"warp-exit-h3-g1-1", "warp-exit-h2-g1-1",
-		"warp-front-h3-g1-1", "warp-front-h3-g1-2", "warp-front-h2-g1-1",
-		pool.FrontGroupName(pool.NetworkH3, 1),
-		pool.FrontGroupName(pool.NetworkH2, 1),
-	})
+type testProvider struct {
+	P.ProxyProvider
+	err    error
+	closed bool
 }
 
-func TestPreparePreservesRoutingMark(t *testing.T) {
-	C.SetHomeDir(t.TempDir())
-	const mark int32 = 0x2023
-	oldMark := dialer.DefaultRoutingMark.Load()
-	oldIPv6 := resolver.DisableIPv6
-	dialer.DefaultRoutingMark.Store(mark)
-	resolver.DisableIPv6 = true
-	defer func() {
-		dialer.DefaultRoutingMark.Store(oldMark)
-		resolver.DisableIPv6 = oldIPv6
-	}()
-	var changed atomic.Bool
-	stop := make(chan struct{})
-	go func() {
-		for {
-			select {
-			case <-stop:
-				return
-			default:
-			}
-			if dialer.DefaultRoutingMark.Load() != mark || !resolver.DisableIPv6 {
-				changed.Store(true)
-			}
+func (p *testProvider) Initial() error { return p.err }
+func (p *testProvider) Close() error   { p.closed = true; closeProvider(p.ProxyProvider); return nil }
+
+func TestPublishMergesProvidersAndPreservesOldPoolOnFailure(t *testing.T) {
+	compatible := adapter.NewProxy(outbound.NewCompatible())
+	old := &testProvider{}
+	oldH2 := &testProvider{}
+	oldH3 := &testProvider{}
+	other := &testProvider{}
+	oldExit := &stubProxy{name: "old", alive: true}
+	nextExit := &stubProxy{name: "next", alive: true}
+	initial, initialProvider, err := makeGroup(pool.PoolName, []string{"old"}, map[string]C.Proxy{"COMPATIBLE": compatible, "old": oldExit})
+	if err != nil {
+		t.Fatal(err)
+	}
+	old.ProxyProvider = initialProvider
+	route := &switchPool{view: &routeView{group: initial, exits: []string{"old"}}}
+	r := &Runtime{
+		proxies:   map[string]C.Proxy{"COMPATIBLE": compatible, "old": oldExit, pool.PoolName: route},
+		providers: map[string]P.ProxyProvider{pool.PoolName: old, "h2": oldH2, "h3": oldH3, "other": other},
+		route:     route,
+	}
+	tunnel.UpdateProxies(r.proxies, r.providers)
+	t.Cleanup(func() { tunnel.UpdateProxies(nil, nil) })
+	stage := func(pd *testProvider) *Stage {
+		return &Stage{
+			proxies:   map[string]C.Proxy{"COMPATIBLE": compatible, "old": oldExit, "next": nextExit},
+			owned:     map[string]C.Proxy{"next": nextExit},
+			providers: map[string]P.ProxyProvider{"new-h2": pd},
 		}
-	}()
-	cfg, restore, err := Prepare(mustYAML(t, 0,
-		[]deviceSpec{
-			{pool.NetworkH3, "warp-front-h3-1", "162.159.198.1", 4443},
-			{pool.NetworkH2, "warp-front-h2-1", "162.159.198.10", 443},
-		},
-		[]deviceSpec{
-			{pool.NetworkH3, "warp-exit-h3-1", "162.159.198.2", 8443},
-			{pool.NetworkH2, "warp-exit-h2-1", "162.159.198.11", 8443},
-		},
-	))
-	close(stop)
-	if restore != nil {
-		defer restore()
 	}
+	undo, err := r.Overlap(stage(&testProvider{}), []string{"old", "next"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Proxies[pool.PoolName] == nil || cfg.Proxies[pool.FrontGroupName(pool.NetworkH3, 0)] == nil || cfg.Proxies[pool.FrontGroupName(pool.NetworkH2, 0)] == nil {
-		t.Fatal("missing pool or front pools")
+	if r.route.selected() != initial || old.closed || tunnel.Providers()[pool.PoolName].Count() != 2 {
+		t.Fatal("canary did not retain the original consumer route")
 	}
-	if changed.Load() || dialer.DefaultRoutingMark.Load() != mark || !resolver.DisableIPv6 {
-		t.Fatal("prepare changed process-global dialer settings")
+	undo()
+	badProvider := &testProvider{err: errors.New("provider init failed")}
+	bad := stage(badProvider)
+	if err := r.Publish(bad, []string{"next"}, true); err == nil {
+		t.Fatal("provider initialization failure was ignored")
+	}
+	bad.Discard()
+	if !badProvider.closed || old.closed || route.selected() != initial || tunnel.Providers()[pool.PoolName] != old || tunnel.Proxies()["next"] != nil {
+		t.Fatal("failed preparation changed the live provider or route")
+	}
+	if err := r.Publish(stage(&testProvider{}), []string{"next"}, true); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { closeProvider(r.providers[pool.PoolName]) })
+	want := []string{"next"}
+	if !old.closed || !slices.Equal(route.view.exits, want) {
+		t.Fatalf("publish did not replace route before closing old provider: %v", route.view.exits)
+	}
+	for name, pd := range map[string]P.ProxyProvider{"h2": oldH2, "h3": oldH3, "other": other} {
+		if tunnel.Providers()[name] != pd {
+			t.Fatalf("provider %s was lost", name)
+		}
+	}
+	if tunnel.Proxies()["old"] != oldExit {
+		t.Fatal("old exit disappeared before reap")
 	}
 }
 
-type deviceSpec struct {
-	network string
-	name    string
-	server  string
-	port    int
-}
-
-func mustYAML(t *testing.T, gen int, fronts, exits []deviceSpec) []byte {
-	t.Helper()
-	devices := make([]pool.Device, 0, len(fronts)+len(exits))
-	for _, f := range fronts {
-		devices = append(devices, mustDev(t, pool.RoleFront, f.network, gen, f.name, f.server, f.port))
+func TestStagingIsolatesDialerAndKeepsRoutingMark(t *testing.T) {
+	C.SetHomeDir(t.TempDir())
+	makeLayout := func(gen int, front, exit string) pool.Layout {
+		t.Helper()
+		l, err := pool.NewLayout([]pool.Device{
+			mustDev(t, pool.RoleFront, pool.NetworkH2, gen, front, "162.159.198.10", 4443),
+			mustDev(t, pool.RoleExit, pool.NetworkH2, gen, exit, "162.159.198.11", 8443),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return l
 	}
-	for _, e := range exits {
-		devices = append(devices, mustDev(t, pool.RoleExit, e.network, gen, e.name, e.server, e.port))
-	}
-	raw, err := pool.YAML(devices, false)
+	first := makeLayout(0, "old-front", "old-exit")
+	raw, err := first.YAML(false, pool.DirectRules{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return raw
+	cfg, err := config.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := Configure(cfg, raw, first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tunnel.UpdateProxies(r.proxies, r.providers)
+	t.Cleanup(func() { tunnel.UpdateProxies(nil, nil) })
+	if cfg.DNS.NameServer[0].ProxyAdapter != r.route {
+		t.Fatal("DNS is not bound to live route")
+	}
+	oldMark := dialer.DefaultRoutingMark.Load()
+	dialer.DefaultRoutingMark.Store(0x2023)
+	t.Cleanup(func() { dialer.DefaultRoutingMark.Store(oldMark) })
+	next := makeLayout(1, "new-front", "new-exit")
+	raw, err = next.YAML(false, pool.DirectRules{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := r.Stage(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Discard()
+	if s.Proxy("new-exit").ProxyInfo().DialerProxy != next.Targets[pool.NetworkH2] {
+		t.Fatal("candidate is not bound to its versioned front pool")
+	}
+	if tunnel.Proxies()["new-exit"] != nil || tunnel.Proxies()[next.Targets[pool.NetworkH2]] != nil {
+		t.Fatal("stage leaked into live map")
+	}
+	if dialer.DefaultRoutingMark.Load() != 0x2023 {
+		t.Fatal("staging rewrote routing mark")
+	}
+}
+
+func TestProbeRequiresExpectedStatus(t *testing.T) {
+	ctx := context.Background()
+	if err := ProbeNode(ctx, &stubProxy{alive: false}); err == nil {
+		t.Fatal("URLTest with unexpected HTTP status was accepted")
+	}
+	if err := ProbeNode(ctx, &stubProxy{alive: true}); err != nil {
+		t.Fatal(err)
+	}
+	if VerifiedAlive(adapter.NewProxy(outbound.NewCompatible())) {
+		t.Fatal("optimistic initial health was treated as verified")
+	}
+}
+
+func TestReapWaitsForDialsAndConnections(t *testing.T) {
+	oldExit := &trackedProxy{Proxy: &stubProxy{name: "old", alive: true}}
+	old := &routeView{exits: []string{"old"}}
+	route := &switchPool{view: old}
+	r := &Runtime{proxies: map[string]C.Proxy{"old": oldExit}, route: route}
+	_, done := route.borrow()
+	route.mu.Lock()
+	route.replaceLocked(&routeView{})
+	route.mu.Unlock()
+	if got := r.Reap([]string{"old"}, false); len(got) != 0 {
+		t.Fatal("reaped a borrowed route")
+	}
+	_, finishDial := oldExit.begin(context.Background())
+	if finishDial == nil {
+		t.Fatal("exit was sealed while dialing")
+	}
+	done()
+	if got := r.Reap([]string{"old"}, false); len(got) != 0 {
+		t.Fatal("reaped an exit with a live lease")
+	}
+	finishDial()
+	oldExit.release()
+	if got := r.Reap([]string{"old"}, false); !slices.Equal(got, []string{"old"}) {
+		t.Fatalf("did not reap idle exit: %v", got)
+	}
+	if _, done := oldExit.begin(context.Background()); done != nil {
+		t.Fatal("old exit accepted traffic after reap")
+	}
+	tunnel.UpdateProxies(nil, nil)
+}
+
+func TestForcedReapCancelsPendingDialAndRejectsLateConnection(t *testing.T) {
+	proxy := &trackedProxy{Proxy: &stubProxy{name: "old"}, exit: true}
+	route := &switchPool{view: &routeView{exits: []string{"old"}}}
+	runtime := &Runtime{proxies: map[string]C.Proxy{"old": proxy}, route: route}
+	t.Cleanup(func() { tunnel.UpdateProxies(nil, nil) })
+	ctx, done := proxy.begin(context.Background())
+	if done == nil {
+		t.Fatal("dial unexpectedly rejected")
+	}
+	defer done()
+	if got := runtime.Reap([]string{"old"}, true); len(got) != 0 || ctx.Err() != nil {
+		t.Fatal("forced reap touched an active exit")
+	}
+	route.mu.Lock()
+	route.replaceLocked(&routeView{})
+	route.mu.Unlock()
+	if got := runtime.Reap([]string{"old"}, true); len(got) != 0 {
+		t.Fatal("removed exit before its pending dial completed")
+	}
+	select {
+	case <-ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("pending dial was not canceled")
+	}
+	if proxy.track(nil) {
+		t.Fatal("sealed exit accepted a late connection")
+	}
+	proxy.release()
+	if got := runtime.Reap([]string{"old"}, true); !slices.Equal(got, []string{"old"}) {
+		t.Fatalf("reap after pending dial canceled: %v", got)
+	}
+}
+
+type stubProxy struct {
+	C.Proxy
+	name  string
+	alive bool
+}
+
+func (p *stubProxy) Name() string                      { return p.name }
+func (p *stubProxy) Close() error                      { return nil }
+func (p *stubProxy) ProxyInfo() C.ProxyInfo            { return C.ProxyInfo{} }
+func (p *stubProxy) AliveForTestUrl(string) bool       { return p.alive }
+func (p *stubProxy) DelayHistory() []C.DelayHistory    { return nil }
+func (p *stubProxy) LastDelayForTestUrl(string) uint16 { return 1 }
+func (p *stubProxy) URLTest(context.Context, string, utils.IntRanges[uint16]) (uint16, error) {
+	return 1, nil
+}
+func (p *stubProxy) DialContext(context.Context, *C.Metadata) (C.Conn, error) {
+	return nil, net.ErrClosed
 }
 
 func mustDev(t *testing.T, role, network string, gen int, name, server string, port int) pool.Device {
@@ -231,43 +274,5 @@ func mustDev(t *testing.T, role, network string, gen int, name, server string, p
 		IPv6:       "2606:4700:110::1",
 		Server:     server,
 		Port:       port,
-	}
-}
-
-func TestProbeTracksPartialFrontFailureAndAllFail(t *testing.T) {
-	tracks := []ProbeTrack{{
-		Name:   "h3",
-		Fronts: []string{"front-1", "front-2"},
-		Exits:  []string{"exit-1", "exit-2"},
-	}}
-
-	// One front fails and one front succeeds; first exit fails and second succeeds.
-	var probed []string
-	err := probeTracksWith(nil, tracks, func(_ *config.Config, name string) error {
-		probed = append(probed, name)
-		switch name {
-		case "front-1", "exit-1":
-			return errors.New("timeout")
-		default:
-			return nil
-		}
-	})
-	if err != nil {
-		t.Fatalf("expected partial front failure to pass, got %v", err)
-	}
-	wantProbed := []string{"front-1", "front-2", "exit-1", "exit-2"}
-	if strings.Join(probed, ",") != strings.Join(wantProbed, ",") {
-		t.Fatalf("probed = %v, want %v", probed, wantProbed)
-	}
-
-	// All fronts fail -> returns first front error without probing exits.
-	err = probeTracksWith(nil, tracks, func(_ *config.Config, name string) error {
-		if strings.HasPrefix(name, "exit-") {
-			t.Fatalf("exit %s should not be probed when all fronts failed", name)
-		}
-		return errors.New("udp blocked")
-	})
-	if err == nil || !strings.Contains(err.Error(), "probe h3 front front-1") {
-		t.Fatalf("expected first front error, got %v", err)
 	}
 }
