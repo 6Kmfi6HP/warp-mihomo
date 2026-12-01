@@ -9,7 +9,8 @@
 1. **网络共享**：业务容器通过 `network_mode: "service:warp-mihomo"` 共享 `warp-mihomo` 的网络命名空间。
 2. **透明劫持**：mihomo 启用 `tun`（`stack: mips`、`auto-route: true`、`auto-redirect: true`），在 Linux 下使用 mark 模式接管容器内的公网出站流量及端口 53 的 DNS 请求（`dns-hijack`）。
 3. **直连绕行**：容器内网及保留地址段（`0.0.0.0/8`、`10.0.0.0/8`、`100.64.0.0/10`、`127.0.0.0/8`、`169.254.0.0/16`、`172.16.0.0/12`、`192.168.0.0/16`、`198.18.0.0/15`、`224.0.0.0/4`、`::/127`、`fc00::/7`、`fe80::/10`）保持直连，不进入 WARP。
-4. **双协议同池架构与轮换**：
+4. **入站代理**：`WARP_MIXED_PORT`（默认 `1080`）在容器所有接口上提供无认证的 HTTP/SOCKS5。能连上的客户端也可以通过现有 `DIRECT` 规则访问内网地址。共享网络命名空间的容器用 `127.0.0.1`。宿主机默认只发布到本机回环；同一 Docker 网络里的其他容器不必发布端口，直接连容器地址即可。设为 `0` 则不监听，并删掉 `ports`，不要把发布规格写成 `0`。
+5. **双协议同池架构与轮换**：
    - 池内部按协议分轨：H3（QUIC + `bbr`）前置组成 `warp-front-h3-pool`（轮换代为 `warp-front-h3-pool-g<N>`），供 H3 出口（使用 `162.159.198.1` / `.2` 搭配不同端口）拨号；H2（`network: h2`）前置组成 `warp-front-h2-pool`（轮换代为 `warp-front-h2-pool-g<N>`），供 H2 出口（使用 `162.159.198.3`–`254` 独立 IP）拨号。
    - 全部 H3 与 H2 出口统一汇入单一 `warp-pool`（`round-robin`）对外负载均衡；目标服务器看到的是出口节点 IP，而非前置节点 IP；同一接入点下 IPv4 仍可能碰撞，IPv6 按设备独立分配。
    - `WARP_ROTATE` 将轮换槽位均匀分布在一个周期内，正常情况下先 H2 后 H3。两轨分别维护进度与退避。后台注册的官方和备用请求都通过 mihomo 带 routing mark 的直连拨号离开 TUN。失败按 `1m → 2m → 5m → 15m → 30m` 退避，以轮换周期为上限，已注册的候选凭证留在内存重试。
@@ -30,12 +31,12 @@
 
 ## 3. 快速部署（Docker Compose）
 
-新建 `compose.yaml`（生产环境建议固定具体版本标签，例如 `0.1.0` 或跟踪小版本的 `0.1`）：
+新建 `compose.yaml`（生产环境建议固定包含该监听的版本标签。`0.1.0` 还没有 `mixed-port`，下面用 `edge` 表示当前主线）：
 
 ```yaml
 services:
   warp-mihomo:
-    image: ghcr.io/6kmfi6hp/warp-mihomo:0.1.0
+    image: ghcr.io/6kmfi6hp/warp-mihomo:edge
     cap_add:
       - NET_ADMIN
     devices:
@@ -46,15 +47,18 @@ services:
       WARP_FRONTS_H2: "1"
       WARP_EXITS_H2: "1"
       WARP_ROTATE: "1h"
+      WARP_MIXED_PORT: "1080"
       SKIP_SYSTEM_IPV6_CHECK: "1"
     dns:
       - 1.1.1.1
       - 1.0.0.1
     volumes:
       - warp-data:/data
-    # 所有业务容器对外暴露的端口都必须写在这里，不能写在业务容器上
-    # ports:
-    #   - "8080:8080"
+    # 所有业务容器对外暴露的端口都必须写在这里，不能写在业务容器上。
+    # 默认只发给宿主机回环。改成 "1080:1080" 会暴露到宿主机所有接口。
+    # WARP_MIXED_PORT=0 时删掉这一项，不要写成 "0:0"。
+    ports:
+      - "127.0.0.1:1080:1080"
     healthcheck:
       test: ["CMD", "warp-mihomo", "health"]
       interval: 30s
@@ -107,6 +111,8 @@ docker compose up -d
 | `WARP_ROTATE` | `1h` | 自动轮换间隔（Go duration 格式，如 `30m`、`2h`）；设为 `0` 关闭轮换 |
 | `WARP_ROTATE_CANARY` | `15s` | 新出口观察窗口（Go duration 格式），设为 `0` 则首测通过后立即复测 |
 | `WARP_TUN` | `true` | 是否启用 TUN；设为 `0`、`false` 或 `no` 可关闭 |
+| `WARP_MIXED_PORT` | `1080` | 容器内 HTTP 与 SOCKS5 共用端口，监听所有接口，无认证。`0` 关闭。绑定失败时进程退出，不会带着一个没在听的端口继续跑。共享网络命名空间的容器用 `127.0.0.1`。SOCKS5 的域名由 mihomo 解析，客户端要用 `socks5h` |
+| `WARP_MIXED_PUBLISH` | `127.0.0.1:1080:1080` | 只用于 Compose 端口发布，不传给进程。默认限宿主机回环。`1080:1080` 开放宿主机所有接口。监听端口改了，容器侧也要改。`WARP_MIXED_PORT=0` 时删掉 `ports`，不要设成 `0` 或 `0:0` |
 | `WARP_DIRECT` | 空 | 逗号分隔的直连绕过列表（支持域名、`.后缀`/`*.后缀`、IP/CIDR），命中后走 `DIRECT` |
 | `WARP_DIRECT_FILE` | `<WARP_DATA>/direct.yaml` | 直连绕过 YAML 配置文件路径；未显式设置时若默认文件存在则自动加载，显式设置时文件必须存在 |
 | `SKIP_SYSTEM_IPV6_CHECK` | `1`（容器内） | 跳过系统 IPv6 检查，`run` 启动时若为空也会默认设为 `1` |

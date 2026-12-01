@@ -171,7 +171,7 @@ rules:
 		mustDevice(t, RoleExit, NetworkH2, "warp-exit-h2-1", "162.159.198.20", 443),
 	}
 	for _, tun := range []bool{true, false} {
-		raw, err := YAMLWithDirect(devices, tun, direct)
+		raw, err := YAMLWithDirect(devices, tun, direct, 0)
 		if err != nil {
 			t.Fatalf("tun=%t yaml: %v", tun, err)
 		}
@@ -214,5 +214,42 @@ rules:
 		if !strings.Contains(string(raw), "\"rule-set:"+directDomainSet+"\":") {
 			t.Fatalf("tun=%t missing nameserver-policy key in YAML:\n%s", tun, raw)
 		}
+		if cfg.General.MixedPort != 0 || cfg.General.AllowLan {
+			t.Fatalf("tun=%t unexpected inbound %+v", tun, cfg.General.Inbound)
+		}
+	}
+}
+
+func TestMixedPortListensOnAllInterfaces(t *testing.T) {
+	devices := []Device{
+		mustDevice(t, RoleFront, NetworkH3, "warp-front-h3-1", "162.159.198.1", 4443),
+		mustDevice(t, RoleExit, NetworkH3, "warp-exit-h3-1", "162.159.198.2", 8443),
+	}
+	raw, err := YAML(devices, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opened, err := YAMLWithDirect(devices, true, DirectRules{}, 1080)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "mixed-port:") || strings.Contains(string(raw), "bind-address:") {
+		t.Fatalf("closed config published a listener:\n%s", raw)
+	}
+	for _, line := range []string{"allow-lan: true\n", "mixed-port: 1080\n", "bind-address: '*'\n"} {
+		if !strings.Contains(string(opened), line) {
+			t.Fatalf("open config missing %q:\n%s", line, opened)
+		}
+	}
+	C.SetHomeDir(t.TempDir())
+	cfg, err := config.Parse(opened)
+	if err != nil {
+		t.Fatalf("parse: %v\n%s", err, opened)
+	}
+	if cfg.General.MixedPort != 1080 || !cfg.General.AllowLan || cfg.General.BindAddress != "*" {
+		t.Fatalf("inbound %+v", cfg.General.Inbound)
+	}
+	if _, err := YAMLWithDirect(devices, true, DirectRules{}, 65536); err == nil {
+		t.Fatal("expected out-of-range port to fail")
 	}
 }

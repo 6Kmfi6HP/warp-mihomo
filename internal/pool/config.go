@@ -8,7 +8,7 @@ import (
 
 // YAML renders a mihomo config without custom bypass rules.
 func YAML(devices []Device, tun bool) ([]byte, error) {
-	return YAMLWithDirect(devices, tun, DirectRules{})
+	return YAMLWithDirect(devices, tun, DirectRules{}, 0)
 }
 
 // YAMLWithDirect renders a mihomo config. Each enabled protocol track (H3 with
@@ -21,18 +21,28 @@ func YAML(devices []Device, tun bool) ([]byte, error) {
 // warp-pool via DIRECT (and direct DoH resolution for domain entries). Mihomo
 // marks its own dials so the fronts and DIRECT dials still leave through the
 // container NIC.
-func YAMLWithDirect(devices []Device, tun bool, direct DirectRules) ([]byte, error) {
+func YAMLWithDirect(devices []Device, tun bool, direct DirectRules, mixedPort int) ([]byte, error) {
 	layout, err := NewLayout(devices)
 	if err != nil {
 		return nil, err
 	}
-	return layout.YAML(tun, direct)
+	return layout.YAML(tun, direct, mixedPort)
 }
 
 // YAML renders the committed layout, including any front pools still used by active exits.
-func (layout Layout) YAML(tun bool, direct DirectRules) ([]byte, error) {
+// mixedPort 0 leaves the process without an inbound proxy. A positive port is a
+// mixed HTTP and SOCKS5 listener on every interface, so the host and other
+// containers can dial it the way warp-docker's GOST :1080 does.
+func (layout Layout) YAML(tun bool, direct DirectRules, mixedPort int) ([]byte, error) {
+	if mixedPort < 0 || mixedPort > 65535 {
+		return nil, fmt.Errorf("mixed port %d out of range", mixedPort)
+	}
 	var b strings.Builder
-	b.WriteString("allow-lan: false\n")
+	fmt.Fprintf(&b, "allow-lan: %t\n", mixedPort > 0)
+	if mixedPort > 0 {
+		fmt.Fprintf(&b, "mixed-port: %d\n", mixedPort)
+		b.WriteString("bind-address: '*'\n")
+	}
 	b.WriteString("mode: rule\n")
 	b.WriteString("log-level: info\n")
 	b.WriteString("ipv6: true\n")

@@ -112,7 +112,7 @@ func TestStagingIsolatesDialerAndKeepsRoutingMark(t *testing.T) {
 		return l
 	}
 	first := makeLayout(0, "old-front", "old-exit")
-	raw, err := first.YAML(false, pool.DirectRules{})
+	raw, err := first.YAML(false, pool.DirectRules{}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,7 +133,7 @@ func TestStagingIsolatesDialerAndKeepsRoutingMark(t *testing.T) {
 	dialer.DefaultRoutingMark.Store(0x2023)
 	t.Cleanup(func() { dialer.DefaultRoutingMark.Store(oldMark) })
 	next := makeLayout(1, "new-front", "new-exit")
-	raw, err = next.YAML(false, pool.DirectRules{})
+	raw, err = next.YAML(false, pool.DirectRules{}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

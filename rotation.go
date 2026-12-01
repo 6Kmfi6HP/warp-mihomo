@@ -36,6 +36,7 @@ type rotation struct {
 	persistMu sync.Mutex
 	data      string
 	tun       bool
+	mixedPort int
 	direct    pool.DirectRules
 	canary    time.Duration
 	runtime   *reload.Runtime
@@ -301,7 +302,7 @@ func (r *rotation) advance(ctx context.Context, track *trackRotation) error {
 		}
 	}
 	next.Compact()
-	raw, err := next.YAML(r.tun, r.direct)
+	raw, err := next.YAML(r.tun, r.direct, r.mixedPort)
 	if err != nil {
 		return err
 	}
@@ -387,7 +388,7 @@ func (r *rotation) persist() {
 		fmt.Fprintf(os.Stderr, "rotate: write live devices.json: %v\n", err)
 		return
 	}
-	raw, err := layout.YAML(r.tun, r.direct)
+	raw, err := layout.YAML(r.tun, r.direct, r.mixedPort)
 	if err == nil {
 		err = pool.WriteConfig(filepath.Join(r.data, "mihomo.yaml"), raw)
 	}

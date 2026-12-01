@@ -58,7 +58,7 @@ func rotationForTest(t *testing.T, spec pool.Spec, localExits ...bool) (*rotatio
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw, err := layout.YAML(false, pool.DirectRules{})
+	raw, err := layout.YAML(false, pool.DirectRules{}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,6 +93,73 @@ func rotationForTest(t *testing.T, spec pool.Spec, localExits ...bool) (*rotatio
 		register: func(context.Context, string) (warp.Identity, error) { return id, nil },
 		probe:    func(context.Context, C.Proxy) error { return nil },
 	}, id
+}
+
+func TestMixedPortFlags(t *testing.T) {
+	t.Setenv("WARP_MIXED_PORT", "")
+	opts, err := flags("run", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if opts.mixedPort != 1080 {
+		t.Fatalf("default mixed port %d", opts.mixedPort)
+	}
+
+	t.Setenv("WARP_MIXED_PORT", "18080")
+	opts, err = flags("run", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if opts.mixedPort != 18080 {
+		t.Fatalf("env mixed port %d", opts.mixedPort)
+	}
+
+	opts, err = flags("run", []string{"-mixed-port", "0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if opts.mixedPort != 0 {
+		t.Fatalf("flag did not override env: %d", opts.mixedPort)
+	}
+
+	t.Setenv("WARP_MIXED_PORT", "nope")
+	if _, err := flags("run", nil); err == nil {
+		t.Fatal("expected invalid WARP_MIXED_PORT to fail")
+	}
+}
+
+func TestEnsureMixedRequiresListener(t *testing.T) {
+	if err := ensureMixed(0); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	port := ln.Addr().(*net.TCPAddr).Port
+	if err := ensureMixed(port); err != nil {
+		t.Fatal(err)
+	}
+	ln.Close()
+	if err := ensureMixed(port); err == nil {
+		t.Fatal("expected closed port to fail")
+	}
+}
+
+func TestPersistKeepsMixedPort(t *testing.T) {
+	r, _ := rotationForTest(t, pool.Spec{FrontsH2: 1, ExitsH2: 1})
+	r.mixedPort = 18080
+	r.persist()
+	raw, err := os.ReadFile(filepath.Join(r.data, "mihomo.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range []string{"mixed-port: 18080\n", "bind-address: '*'\n", "allow-lan: true\n"} {
+		if !strings.Contains(string(raw), line) {
+			t.Fatalf("persisted config missing %q:\n%s", line, raw)
+		}
+	}
 }
 
 func TestH2MicroBatchSurvivesH3AndWriteFailures(t *testing.T) {

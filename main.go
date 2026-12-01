@@ -69,7 +69,8 @@ type runOptions struct {
 	exitsH3  int
 	frontsH2 int
 	exitsH2  int
-	tun      bool
+	tun       bool
+	mixedPort int
 }
 
 func (o runOptions) spec() pool.Spec {
@@ -110,13 +111,13 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
-	raw, err := layout.YAML(opts.tun, direct)
+	raw, err := layout.YAML(opts.tun, direct, opts.mixedPort)
 	if err != nil {
 		return err
 	}
 	path := filepath.Join(opts.data, "mihomo.yaml")
 	C.SetHomeDir(opts.data)
-	fmt.Fprintf(os.Stderr, "mihomo %s devices %d (h3: %d fronts/%d exits, h2: %d fronts/%d exits) tun %t\n", C.Version, len(layout.Devices), opts.frontsH3, opts.exitsH3, opts.frontsH2, opts.exitsH2, opts.tun)
+	fmt.Fprintf(os.Stderr, "mihomo %s devices %d (h3: %d fronts/%d exits, h2: %d fronts/%d exits) tun %t mixed-port %d\n", C.Version, len(layout.Devices), opts.frontsH3, opts.exitsH3, opts.frontsH2, opts.exitsH2, opts.tun, opts.mixedPort)
 	if len(direct.Domains) > 0 || len(direct.CIDRs) > 0 || len(direct.Rules) > 0 {
 		fmt.Fprintf(os.Stderr, "direct bypass: %d domains, %d cidrs, %d rules\n", len(direct.Domains), len(direct.CIDRs), len(direct.Rules))
 	}
@@ -130,6 +131,9 @@ func run(args []string) error {
 	}
 	hub.ApplyConfig(cfg)
 	defer executor.Shutdown()
+	if err := ensureMixed(opts.mixedPort); err != nil {
+		return err
+	}
 	if err := pool.WriteConfig(path, raw); err != nil {
 		fmt.Fprintf(os.Stderr, "write live mihomo.yaml: %v\n", err)
 	}
@@ -149,7 +153,7 @@ func run(args []string) error {
 		}
 		r := &rotation{
 			layout: layout, inventory: layout.Clone(), nextID: layout.NextGeneration(),
-			data: opts.data, tun: opts.tun, direct: direct, canary: canary, runtime: runtime,
+			data: opts.data, tun: opts.tun, mixedPort: opts.mixedPort, direct: direct, canary: canary, runtime: runtime,
 			register: func(ctx context.Context, name string) (warp.Identity, error) {
 				return registerOnce(ctx, client, fallbackRegURL, name)
 			},
@@ -269,19 +273,66 @@ func flags(name string, args []string) (runOptions, error) {
 	frontsH2 := fs.Int("fronts-h2", getenvInt("WARP_FRONTS_H2", 1), "H2 front devices in the H2 front pool")
 	exitsH2 := fs.Int("exits-h2", getenvInt("WARP_EXITS_H2", 1), "H2 exit devices in warp-pool")
 	tun := fs.Bool("tun", getenvBool("WARP_TUN", true), "enable TUN")
+	mixedPort := fs.Int("mixed-port", 0, "HTTP and SOCKS5 listen port (0 disables; default 1080 from WARP_MIXED_PORT)")
 	fallback := fs.String("fallback-reg-url", getenv("WARP_FALLBACK_REG_URL", warp.DefaultFallbackRegURL), "browser-style registration endpoint used when Cloudflare answers 429 (\"off\" disables)")
 	if err := fs.Parse(args); err != nil {
 		return runOptions{}, err
 	}
+	port := *mixedPort
+	if !mixedPortSet(fs) {
+		var err error
+		port, err = mixedPortFromEnv()
+		if err != nil {
+			return runOptions{}, err
+		}
+	} else if port < 0 || port > 65535 {
+		return runOptions{}, fmt.Errorf("mixed port %d out of range", port)
+	}
 	fallbackRegURL = normalizeFallback(*fallback)
 	return runOptions{
-		data:     *data,
-		frontsH3: *frontsH3,
-		exitsH3:  *exitsH3,
-		frontsH2: *frontsH2,
-		exitsH2:  *exitsH2,
-		tun:      *tun,
+		data:      *data,
+		frontsH3:  *frontsH3,
+		exitsH3:   *exitsH3,
+		frontsH2:  *frontsH2,
+		exitsH2:   *exitsH2,
+		tun:       *tun,
+		mixedPort: port,
 	}, nil
+}
+
+func mixedPortSet(fs *flag.FlagSet) bool {
+	set := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "mixed-port" {
+			set = true
+		}
+	})
+	return set
+}
+
+// ensureMixed fails startup when an enabled mixed listener is not accepting TCP.
+// Mihomo logs a bind error and keeps running; UDP bind failure also closes the TCP listener.
+func ensureMixed(port int) error {
+	if port == 0 {
+		return nil
+	}
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), 2*time.Second)
+	if err != nil {
+		return fmt.Errorf("mixed port %d is not listening: %w", port, err)
+	}
+	return conn.Close()
+}
+
+func mixedPortFromEnv() (int, error) {
+	v := os.Getenv("WARP_MIXED_PORT")
+	if v == "" {
+		return 1080, nil
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 || n > 65535 {
+		return 0, fmt.Errorf("WARP_MIXED_PORT must be an integer from 0 to 65535")
+	}
+	return n, nil
 }
 
 func getenv(key, fallback string) string {
