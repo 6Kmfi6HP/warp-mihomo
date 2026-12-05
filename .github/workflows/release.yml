@@ -63,6 +63,8 @@ jobs:
           cache: true
       - name: Test
         run: CGO_ENABLED=0 go test -tags with_gvisor ./...
+      - name: Vet
+        run: CGO_ENABLED=0 go vet -tags with_gvisor ./...
 
   image:
     needs: [stamp, test]

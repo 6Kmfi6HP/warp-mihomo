@@ -464,3 +464,58 @@ func mustDevice(t *testing.T, role, network, name, server string, port int) Devi
 		Port:       port,
 	}
 }
+
+// TestLocalCIDRsValidForSingTun enforces the sing-tun route-exclude-address
+// invariant: ranges must be canonical, disjoint, non-adjacent ([start, end)
+// must not touch the next range's start), and must not end at the last address
+// of the IPv4 or IPv6 space.
+func TestLocalCIDRsValidForSingTun(t *testing.T) {
+	var v4, v6 []netip.Prefix
+	for _, raw := range localCIDRs {
+		p, err := netip.ParsePrefix(raw)
+		if err != nil {
+			t.Fatalf("parse localCIDR %q: %v", raw, err)
+		}
+		if p != p.Masked() {
+			t.Errorf("localCIDR %q is not canonical (%s)", raw, p.Masked())
+		}
+		if p.Addr().Is4() {
+			v4 = append(v4, p)
+		} else {
+			v6 = append(v6, p)
+		}
+	}
+	check := func(family string, list []netip.Prefix) {
+		t.Helper()
+		for i, p := range list {
+			last := lastAddrOf(p)
+			if !last.Next().IsValid() {
+				t.Errorf("%s localCIDR %s ends at the final address of the space", family, p)
+			}
+			if i > 0 {
+				prevLast := lastAddrOf(list[i-1])
+				if !prevLast.Next().Less(p.Addr()) {
+					t.Errorf("%s localCIDRs %s and %s overlap, are unsorted, or touch (sing-tun rejects touching ranges)", family, list[i-1], p)
+				}
+			}
+		}
+	}
+	check("ipv4", v4)
+	check("ipv6", v6)
+}
+
+func lastAddrOf(p netip.Prefix) netip.Addr {
+	b := p.Addr().AsSlice()
+	hostBits := p.Addr().BitLen() - p.Bits()
+	for i := len(b) - 1; i >= 0 && hostBits > 0; i-- {
+		if hostBits >= 8 {
+			b[i] = 0xff
+			hostBits -= 8
+		} else {
+			b[i] |= (1 << hostBits) - 1
+			hostBits = 0
+		}
+	}
+	addr, _ := netip.AddrFromSlice(b)
+	return addr
+}

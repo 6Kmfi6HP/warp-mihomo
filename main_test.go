@@ -137,6 +137,24 @@ func TestUpstreamSOCKS5Flags(t *testing.T) {
 	}
 }
 
+func TestEnvFlagPrecedenceWithInvalidEnv(t *testing.T) {
+	// Regression invariant: an unset or empty env var uses the default, and a
+	// valid CLI flag overrides even an invalid env var without failing first.
+	t.Setenv("WARP_MIXED_PORT", "not-a-port")
+	opts, err := flags("run", []string{"-mixed-port=18081"})
+	if err != nil {
+		t.Fatalf("flag failed to override invalid env: %v", err)
+	}
+	if opts.mixedPort != 18081 {
+		t.Fatalf("mixedPort = %d, want 18081", opts.mixedPort)
+	}
+	t.Setenv("WARP_MIXED_PORT", "")
+	opts, err = flags("run", nil)
+	if err != nil || opts.mixedPort != 1080 {
+		t.Fatalf("empty WARP_MIXED_PORT = %d, err = %v", opts.mixedPort, err)
+	}
+}
+
 func TestMixedPortFlags(t *testing.T) {
 	t.Setenv("WARP_MIXED_PORT", "")
 	opts, err := flags("run", nil)

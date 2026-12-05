@@ -59,7 +59,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: warp-mihomo run|enroll|health [-data dir] [-fronts-h3 n] [-exits-h3 n] [-fronts-h2 n] [-exits-h2 n] [-tun]")
+	fmt.Fprintln(os.Stderr, "usage: warp-mihomo run|enroll|health [-data dir] [-fronts-h3 n] [-exits-h3 n] [-fronts-h2 n] [-exits-h2 n] [-tun] [-mixed-port port] [-fallback-reg-url url] [-upstream-socks5 url]")
 	fmt.Fprintln(os.Stderr, "       warp-mihomo version")
 }
 
