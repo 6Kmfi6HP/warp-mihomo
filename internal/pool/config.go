@@ -6,6 +6,14 @@ import (
 	"strings"
 )
 
+const (
+	localSet        = "warp-local"
+	directDomainSet = "warp-direct-domain"
+	yamlHead        = "mode: rule\nlog-level: info\nipv6: true\nfind-process-mode: off\ngeo-auto-update: false\n\ntun:\n  enable: "
+	yamlTunMid      = "\n  stack: mips\n  auto-route: true\n  auto-detect-interface: true\n"
+	yamlDNSHead     = "\ndns:\n  enable: true\n  ipv6: true\n  enhanced-mode: redir-host\n  respect-rules: true\n  default-nameserver:\n    - 1.1.1.1\n  nameserver:\n    - \"https://1.1.1.1/dns-query#" + PoolName + "\"\n"
+)
+
 type RenderOptions struct {
 	TUN       bool
 	Direct    DirectRules
@@ -13,244 +21,137 @@ type RenderOptions struct {
 	Upstream  UpstreamProxy
 }
 
-// YAML renders a mihomo config without custom bypass rules.
-func YAML(devices []Device, tun bool) ([]byte, error) {
-	return YAMLWithDirect(devices, tun, DirectRules{}, 0)
-}
-
-// YAMLWithDirect renders a mihomo config. Each enabled protocol track (H3 with
-// BBR and H2) gets its own direct front load-balance pool, and each exit dials
-// through the matching front pool. One unified warp-pool load-balances across
-// all H3 and H2 exits.
-// With TUN, auto-redirect mark mode captures public egress, including sockets
-// bound to a namespace address. Local destinations are excluded before DNS
-// hijack and stay on the container network. Custom direct targets bypass
-// warp-pool via DIRECT (and direct DoH resolution for domain entries). Mihomo
-// marks its own dials so the fronts and DIRECT dials still leave through the
-// container NIC.
-func YAMLWithDirect(devices []Device, tun bool, direct DirectRules, mixedPort int) ([]byte, error) {
-	layout, err := NewLayout(devices)
-	if err != nil {
+func (l Layout) RenderYAML(opts RenderOptions) ([]byte, error) {
+	if err := validateLayout(l); err != nil {
 		return nil, err
 	}
-	return layout.YAML(tun, direct, mixedPort)
-}
-
-// YAML renders the committed layout, including any front pools still used by active exits.
-// mixedPort 0 leaves the process without an inbound proxy. A positive port is a
-// mixed HTTP and SOCKS5 listener on every interface, so the host and other
-// containers can dial it the way warp-docker's GOST :1080 does.
-func (layout Layout) YAML(tun bool, direct DirectRules, mixedPort int) ([]byte, error) {
-	return layout.RenderYAML(RenderOptions{TUN: tun, Direct: direct, MixedPort: mixedPort})
-}
-
-// RenderYAML renders the layout with the process's routing options.
-func (layout Layout) RenderYAML(opts RenderOptions) ([]byte, error) {
-	tun, direct, mixedPort := opts.TUN, opts.Direct, opts.MixedPort
-	if mixedPort < 0 || mixedPort > 65535 {
-		return nil, fmt.Errorf("mixed port %d out of range", mixedPort)
+	if opts.MixedPort < 0 || opts.MixedPort > 65535 {
+		return nil, fmt.Errorf("mixed port %d out of range", opts.MixedPort)
 	}
-	var b strings.Builder
-	fmt.Fprintf(&b, "allow-lan: %t\n", mixedPort > 0)
-	if mixedPort > 0 {
-		fmt.Fprintf(&b, "mixed-port: %d\n", mixedPort)
-		b.WriteString("bind-address: '*'\n")
+	if err := opts.Upstream.ValidateNotLoopback(opts.MixedPort); err != nil {
+		return nil, err
 	}
-	b.WriteString("mode: rule\n")
-	b.WriteString("log-level: info\n")
-	b.WriteString("ipv6: true\n")
-	b.WriteString("find-process-mode: off\n")
-	b.WriteString("geo-auto-update: false\n")
-	b.WriteString("\n")
-	b.WriteString("tun:\n")
-	fmt.Fprintf(&b, "  enable: %t\n", tun)
-	b.WriteString("  stack: mips\n")
-	b.WriteString("  auto-route: true\n")
-	b.WriteString("  auto-detect-interface: true\n")
-	if tun {
-		b.WriteString("  auto-redirect: true\n")
-		b.WriteString("  route-exclude-address:\n")
-		for _, cidr := range localCIDRs {
-			b.WriteString("    - " + strconv.Quote(cidr) + "\n")
+	b := make([]byte, 0, 2048+len(l.Devices)*480+len(opts.Direct.Domains)*32+len(opts.Direct.CIDRs)*32+len(opts.Direct.Rules)*48)
+	appQ := func(pre, val string) { b = append(strconv.AppendQuote(append(b, pre...), val), '\n') }
+	appCIDR := func(c string) {
+		k := "  - IP-CIDR,"
+		if strings.ContainsRune(c, ':') {
+			k = "  - IP-CIDR6,"
 		}
-		b.WriteString("  route-exclude-address-set:\n")
-		b.WriteString("    - " + localSet + "\n")
+		b = append(append(append(b, k...), c...), ",DIRECT,no-resolve\n"...)
 	}
-	b.WriteString("  dns-hijack:\n")
-	b.WriteString("    - any:53\n")
-	b.WriteString("    - tcp://any:53\n")
-	b.WriteString("\n")
-	b.WriteString("dns:\n")
-	b.WriteString("  enable: true\n")
-	b.WriteString("  ipv6: true\n")
-	b.WriteString("  enhanced-mode: redir-host\n")
-	b.WriteString("  respect-rules: true\n")
-	b.WriteString("  default-nameserver:\n")
-	b.WriteString("    - 1.1.1.1\n")
-	b.WriteString("  nameserver:\n")
-	b.WriteString("    - \"https://1.1.1.1/dns-query#" + PoolName + "\"\n")
-	if len(direct.Domains) > 0 {
-		b.WriteString("  nameserver-policy:\n")
-		fmt.Fprintf(&b, "    \"rule-set:%s\":\n", directDomainSet)
-		b.WriteString("      - \"https://1.1.1.1/dns-query#DIRECT\"\n")
+	appGroup := func(name string, members []string, timeout int) {
+		b = append(strconv.AppendInt(append(append(append(b, "  - name: "...), name...), "\n    type: load-balance\n    strategy: round-robin\n    lazy: false\n    url: https://www.gstatic.com/generate_204\n    expected-status: \"204\"\n    interval: 60\n    timeout: "...), int64(timeout), 10), "\n    proxies:\n"...)
+		for _, m := range members {
+			b = append(append(append(b, "      - "...), m...), '\n')
+		}
 	}
-	b.WriteString("  proxy-server-nameserver:\n")
-	b.WriteString("    - 1.1.1.1\n")
-	b.WriteString("\n")
-	b.WriteString("proxies:\n")
+	b = append(strconv.AppendBool(append(b, yamlHead...), opts.TUN), yamlTunMid...)
+	if opts.TUN {
+		b = append(b, "  auto-redirect: true\n  route-exclude-address:\n"...)
+		for _, c := range localCIDRs {
+			appQ("    - ", c)
+		}
+		b = append(b, "  route-exclude-address-set:\n    - "+localSet+"\n"...)
+	}
+	b = append(b, "  dns-hijack:\n    - any:53\n    - tcp://any:53\n"...)
+	if opts.MixedPort > 0 {
+		b = append(strconv.AppendInt(append(b, "mixed-port: "...), int64(opts.MixedPort), 10), "\nbind-address: '*'\nallow-lan: true\n"...)
+	}
+	b = append(b, yamlDNSHead...)
+	if len(opts.Direct.Domains) > 0 {
+		b = append(b, "  nameserver-policy:\n    \"rule-set:"+directDomainSet+"\":\n      - \"https://1.1.1.1/dns-query#DIRECT\"\n"...)
+	}
+	b = append(b, "  proxy-server-nameserver:\n    - 1.1.1.1\n\nproxies:\n"...)
 	timeout := 5000
 	if u := opts.Upstream; u.Enabled() {
-		b.WriteString("  - name: " + UpstreamProxyName + "\n")
-		b.WriteString("    type: socks5\n")
-		fmt.Fprintf(&b, "    server: %s\n    port: %d\n", strconv.Quote(u.Server), u.Port)
-		b.WriteString("    udp: false\n")
+		timeout = 10000
+		b = append(b, "  - name: "+UpstreamProxyName+"\n    type: socks5\n"...)
+		appQ("    server: ", u.Server)
+		b = append(strconv.AppendInt(append(b, "    port: "...), int64(u.Port), 10), "\n    udp: false\n"...)
 		if u.Username != "" {
-			fmt.Fprintf(&b, "    username: %s\n", strconv.Quote(u.Username))
+			appQ("    username: ", u.Username)
 		}
 		if u.Password != "" {
-			fmt.Fprintf(&b, "    password: %s\n", strconv.Quote(u.Password))
-		}
-		timeout = 10000
-	}
-	for _, d := range layout.Devices {
-		if err := writeProxy(&b, d, layout.Exits[d.Name], opts.Upstream.Enabled()); err != nil {
-			return nil, err
+			appQ("    password: ", u.Password)
 		}
 	}
-	b.WriteString("\n")
-	b.WriteString("proxy-groups:\n")
-	for _, group := range layout.GroupNames() {
-		writeLoadBalanceGroup(&b, group, false, timeout, layout.FrontPools[group])
+	for _, d := range l.Devices {
+		if d.Name == "" || d.PrivateKey == "" || d.PublicKey == "" || d.Server == "" || d.IP == "" || d.IPv6 == "" || d.Port < 1 || d.Port > 65535 {
+			return nil, fmt.Errorf("device %q is incomplete", d.Name)
+		}
+		dialer, net := l.Exits[d.Name], deviceNetwork(d)
+		if dialer != "" && d.Role != RoleExit {
+			return nil, fmt.Errorf("device %s cannot dial through the front", d.Name)
+		}
+		if dialer == "" && d.Role == RoleExit {
+			return nil, fmt.Errorf("exit %s has no front group", d.Name)
+		}
+		if opts.Upstream.Enabled() && d.Role == RoleFront {
+			dialer, net = UpstreamProxyName, NetworkH2
+		}
+		b = append(append(append(b, "  - name: "...), d.Name...), "\n    type: masque\n"...)
+		appQ("    server: ", d.Server)
+		b = append(strconv.AppendInt(append(b, "    port: "...), int64(d.Port), 10), '\n')
+		appQ("    private-key: ", d.PrivateKey)
+		appQ("    public-key: ", d.PublicKey)
+		appQ("    ip: ", d.IP)
+		appQ("    ipv6: ", d.IPv6)
+		b = append(b, "    mtu: 1280\n    udp: true\n"...)
+		switch net {
+		case NetworkH3:
+			b = append(b, "    congestion-controller: bbr\n    bbr-profile: standard\n"...)
+		case NetworkH2:
+			b = append(b, "    network: h2\n"...)
+		default:
+			return nil, fmt.Errorf("device %s has unsupported network %q", d.Name, net)
+		}
+		b = append(b, "    sni: consumer-masque.cloudflareclient.com\n    remote-dns-resolve: true\n"...)
+		if dialer != "" {
+			b = append(append(append(b, "    dialer-proxy: "...), dialer...), '\n')
+		}
+		b = append(b, "    dns:\n      - 1.1.1.1\n      - 1.0.0.1\n"...)
 	}
-	writeLoadBalanceGroup(&b, PoolName, false, timeout, layout.ExitNames())
-	b.WriteString("\n")
-	if tun || len(direct.Domains) > 0 {
-		b.WriteString("rule-providers:\n")
-		if tun {
-			b.WriteString("  " + localSet + ":\n")
-			b.WriteString("    type: inline\n")
-			b.WriteString("    behavior: ipcidr\n")
-			b.WriteString("    payload:\n")
-			for _, cidr := range localCIDRs {
-				b.WriteString("      - " + strconv.Quote(cidr) + "\n")
+	b = append(b, "\nproxy-groups:\n"...)
+	for _, g := range l.GroupNames() {
+		appGroup(g, l.FrontPools[g], timeout)
+	}
+	appGroup(PoolName, l.ExitNames(), timeout)
+	if opts.TUN || len(opts.Direct.Domains) > 0 {
+		b = append(b, "\nrule-providers:\n"...)
+		if opts.TUN {
+			b = append(b, "  "+localSet+":\n    type: inline\n    behavior: ipcidr\n    payload:\n"...)
+			for _, c := range localCIDRs {
+				appQ("      - ", c)
 			}
 		}
-		if len(direct.Domains) > 0 {
-			b.WriteString("  " + directDomainSet + ":\n")
-			b.WriteString("    type: inline\n")
-			b.WriteString("    behavior: domain\n")
-			b.WriteString("    payload:\n")
-			for _, domain := range direct.Domains {
-				b.WriteString("      - " + strconv.Quote(domain) + "\n")
+		if len(opts.Direct.Domains) > 0 {
+			b = append(b, "  "+directDomainSet+":\n    type: inline\n    behavior: domain\n    payload:\n"...)
+			for _, d := range opts.Direct.Domains {
+				appQ("      - ", d)
 			}
 		}
-		b.WriteString("\n")
 	}
-	b.WriteString("rules:\n")
-	for _, cidr := range localCIDRs {
-		kind := "IP-CIDR"
-		if strings.Contains(cidr, ":") {
-			kind = "IP-CIDR6"
+	b = append(b, "\nrules:\n"...)
+	for _, c := range localCIDRs {
+		appCIDR(c)
+	}
+	if len(opts.Direct.Domains) > 0 {
+		b = append(b, "  - RULE-SET,"+directDomainSet+",DIRECT\n"...)
+	}
+	for _, p := range opts.Direct.CIDRs {
+		if !p.IsValid() || badControl(p.String()) {
+			return nil, fmt.Errorf("invalid direct CIDR %v", p)
 		}
-		fmt.Fprintf(&b, "  - %s,%s,DIRECT,no-resolve\n", kind, cidr)
+		appCIDR(p.String())
 	}
-	if len(direct.Domains) > 0 {
-		fmt.Fprintf(&b, "  - RULE-SET,%s,DIRECT\n", directDomainSet)
-	}
-	for _, prefix := range direct.CIDRs {
-		kind := "IP-CIDR"
-		if prefix.Addr().Is6() {
-			kind = "IP-CIDR6"
+	for _, r := range opts.Direct.Rules {
+		if badControl(r) {
+			return nil, fmt.Errorf("invalid direct rule %q", r)
 		}
-		fmt.Fprintf(&b, "  - %s,%s,DIRECT,no-resolve\n", kind, prefix.String())
+		appQ("  - ", r)
 	}
-	for _, rule := range direct.Rules {
-		b.WriteString("  - " + rule + "\n")
-	}
-	b.WriteString("  - MATCH," + PoolName + "\n")
-	return []byte(b.String()), nil
+	return append(b, "  - MATCH,"+PoolName+"\n"...), nil
 }
 
-func writeLoadBalanceGroup(b *strings.Builder, name string, lazy bool, timeout int, members []string) {
-	b.WriteString("  - name: " + name + "\n")
-	b.WriteString("    type: load-balance\n")
-	b.WriteString("    strategy: round-robin\n")
-	fmt.Fprintf(b, "    lazy: %t\n", lazy)
-	b.WriteString("    url: https://www.gstatic.com/generate_204\n")
-	b.WriteString("    expected-status: \"204\"\n")
-	b.WriteString("    interval: 60\n")
-	fmt.Fprintf(b, "    timeout: %d\n", timeout)
-	b.WriteString("    proxies:\n")
-	for _, name := range members {
-		b.WriteString("      - " + name + "\n")
-	}
-}
-
-func writeProxy(b *strings.Builder, d Device, dialer string, upstream bool) error {
-	if d.Name == "" || d.PrivateKey == "" || d.PublicKey == "" || d.Server == "" || d.IP == "" || d.IPv6 == "" || d.Port == 0 {
-		return fmt.Errorf("device %q is incomplete", d.Name)
-	}
-	if dialer != "" && d.Role != RoleExit {
-		return fmt.Errorf("device %s cannot dial through the front", d.Name)
-	}
-	net := deviceNetwork(d)
-	if upstream && d.Role == RoleFront {
-		dialer = UpstreamProxyName
-		net = NetworkH2
-	}
-	fmt.Fprintf(b, "  - name: %s\n", d.Name)
-	b.WriteString("    type: masque\n")
-	fmt.Fprintf(b, "    server: %s\n", strconv.Quote(d.Server))
-	fmt.Fprintf(b, "    port: %d\n", d.Port)
-	fmt.Fprintf(b, "    private-key: %s\n", strconv.Quote(d.PrivateKey))
-	fmt.Fprintf(b, "    public-key: %s\n", strconv.Quote(d.PublicKey))
-	fmt.Fprintf(b, "    ip: %s\n", strconv.Quote(d.IP))
-	fmt.Fprintf(b, "    ipv6: %s\n", strconv.Quote(d.IPv6))
-	b.WriteString("    mtu: 1280\n")
-	b.WriteString("    udp: true\n")
-	switch net {
-	case NetworkH3:
-		// Omit network so mihomo uses default QUIC/HTTP3 CONNECT-IP with BBR.
-		b.WriteString("    congestion-controller: bbr\n")
-		b.WriteString("    bbr-profile: standard\n")
-	case NetworkH2:
-		b.WriteString("    network: h2\n")
-	default:
-		return fmt.Errorf("device %s has unsupported network %q", d.Name, net)
-	}
-	b.WriteString("    sni: consumer-masque.cloudflareclient.com\n")
-	b.WriteString("    remote-dns-resolve: true\n")
-	if dialer != "" {
-		b.WriteString("    dialer-proxy: " + dialer + "\n")
-	}
-	b.WriteString("    dns:\n")
-	b.WriteString("      - 1.1.1.1\n")
-	b.WriteString("      - 1.0.0.1\n")
-	return nil
-}
-
-const (
-	localSet        = "warp-local"
-	directDomainSet = "warp-direct-domain"
-)
-
-// localCIDRs are destinations that stay on the container network. The same
-// list is installed before sing-tun's DNS hijack and as the rule-provider that
-// enables auto-redirect mark mode. Prefixes must not touch: sing-tun encodes
-// each range as [start, end), so an end that equals the next start is rejected.
-// A range ending at the last address is also rejected. 198.18.0.0/15 is this
-// stack's TUN range.
-var localCIDRs = []string{
-	"0.0.0.0/8",
-	"10.0.0.0/8",
-	"100.64.0.0/10",
-	"127.0.0.0/8",
-	"169.254.0.0/16",
-	"172.16.0.0/12",
-	"192.168.0.0/16",
-	"198.18.0.0/15",
-	"224.0.0.0/4",
-	"::/127",
-	"fc00::/7",
-	"fe80::/10",
-}
+var localCIDRs = []string{"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16", "198.18.0.0/15", "224.0.0.0/4", "::/127", "fc00::/7", "fe80::/10"}

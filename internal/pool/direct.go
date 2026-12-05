@@ -16,226 +16,118 @@ import (
 
 const DefaultDirectFile = "direct.yaml"
 
-// DirectRules holds user-configured bypass targets routed via DIRECT instead of warp-pool.
 type DirectRules struct {
-	Domains []string
-	CIDRs   []netip.Prefix
-	Rules   []string
+	Domains, Rules []string
+	CIDRs          []netip.Prefix
 }
 
-type directFile struct {
-	Domains []string `yaml:"domains"`
-	CIDRs   []string `yaml:"cidrs"`
-	Rules   []string `yaml:"rules"`
-}
-
-type directBuilder struct {
-	out        DirectRules
-	seenDomain map[string]bool
-	seenCIDR   map[netip.Prefix]bool
-	seenRule   map[string]bool
-}
-
-func newDirectBuilder() *directBuilder {
-	return &directBuilder{
-		seenDomain: map[string]bool{},
-		seenCIDR:   map[netip.Prefix]bool{},
-		seenRule:   map[string]bool{},
+func addUnique[T comparable](dst *[]T, seen map[T]bool, norm func(string) (T, error), vals ...string) error {
+	for _, s := range vals {
+		v, err := norm(s)
+		if err != nil {
+			return err
+		}
+		if !seen[v] {
+			seen[v] = true
+			*dst = append(*dst, v)
+		}
 	}
-}
-
-func (b *directBuilder) addDomain(raw string) error {
-	norm, err := normalizeDirectDomain(raw)
-	if err != nil {
-		return err
-	}
-	if b.seenDomain[norm] {
-		return nil
-	}
-	b.seenDomain[norm] = true
-	b.out.Domains = append(b.out.Domains, norm)
 	return nil
 }
-
-func (b *directBuilder) addCIDR(raw string) error {
-	prefix, err := parseDirectCIDR(raw)
-	if err != nil {
-		return err
+func LoadDirect(dir, envList, filePath string) (DirectRules, error) {
+	var out DirectRules
+	seenDom, seenCIDR, seenRule := map[string]bool{}, map[netip.Prefix]bool{}, map[string]bool{}
+	path := strings.TrimSpace(filePath)
+	if path == "" {
+		path = filepath.Join(dir, DefaultDirectFile)
 	}
-	if b.seenCIDR[prefix] {
-		return nil
-	}
-	b.seenCIDR[prefix] = true
-	b.out.CIDRs = append(b.out.CIDRs, prefix)
-	return nil
-}
-
-func (b *directBuilder) addRule(raw string) error {
-	rule, err := normalizeDirectRule(raw)
-	if err != nil {
-		return err
-	}
-	if b.seenRule[rule] {
-		return nil
-	}
-	b.seenRule[rule] = true
-	b.out.Rules = append(b.out.Rules, rule)
-	return nil
-}
-
-// LoadDirect loads bypass rules from the comma-separated envList (WARP_DIRECT)
-// and a YAML config file. When filePath is empty, filepath.Join(dataDir, DefaultDirectFile)
-// is loaded if it exists; an explicit filePath must exist.
-func LoadDirect(dataDir, envList, filePath string) (DirectRules, error) {
-	b := newDirectBuilder()
-	if err := loadDirectFile(b, dataDir, filePath); err != nil {
+	if raw, err := os.ReadFile(path); err == nil {
+		dec := yaml.NewDecoder(bytes.NewReader(raw))
+		dec.KnownFields(true)
+		var f struct{ Domains, CIDRs, Rules []string }
+		if err = dec.Decode(&f); err != nil && !errors.Is(err, io.EOF) {
+			return DirectRules{}, fmt.Errorf("parse %s: %w", path, err)
+		}
+		if err = errors.Join(
+			addUnique(&out.Domains, seenDom, normalizeDirectDomain, f.Domains...),
+			addUnique(&out.CIDRs, seenCIDR, parseDirectCIDR, f.CIDRs...),
+			addUnique(&out.Rules, seenRule, normalizeDirectRule, f.Rules...),
+		); err != nil {
+			return DirectRules{}, err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) || strings.TrimSpace(filePath) != "" {
 		return DirectRules{}, err
 	}
-	for _, item := range strings.Split(envList, ",") {
-		s := strings.TrimSpace(item)
-		if s == "" {
-			continue
-		}
-		if prefix, err := parseDirectCIDR(s); err == nil {
-			if !b.seenCIDR[prefix] {
-				b.seenCIDR[prefix] = true
-				b.out.CIDRs = append(b.out.CIDRs, prefix)
+	for item := range strings.SplitSeq(envList, ",") {
+		if item = strings.TrimSpace(item); item != "" && addUnique(&out.CIDRs, seenCIDR, parseDirectCIDR, item) != nil {
+			if err := addUnique(&out.Domains, seenDom, normalizeDirectDomain, item); err != nil {
+				return DirectRules{}, fmt.Errorf("WARP_DIRECT %q: %w", item, err)
 			}
-			continue
-		}
-		if err := b.addDomain(s); err != nil {
-			return DirectRules{}, fmt.Errorf("WARP_DIRECT %q: %w", s, err)
 		}
 	}
-	return b.out, nil
+	return out, nil
 }
-
-func loadDirectFile(b *directBuilder, dataDir, filePath string) error {
-	explicit := strings.TrimSpace(filePath) != ""
-	path := strings.TrimSpace(filePath)
-	if !explicit {
-		path = filepath.Join(dataDir, DefaultDirectFile)
-	}
-	raw, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) && !explicit {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("read direct config %s: %w", path, err)
-	}
-	var cfg directFile
-	dec := yaml.NewDecoder(bytes.NewReader(raw))
-	dec.KnownFields(true)
-	if err := dec.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
-		return fmt.Errorf("parse direct config %s: %w", path, err)
-	}
-	for _, d := range cfg.Domains {
-		if err := b.addDomain(d); err != nil {
-			return fmt.Errorf("direct config %s domains: %w", path, err)
-		}
-	}
-	for _, c := range cfg.CIDRs {
-		if err := b.addCIDR(c); err != nil {
-			return fmt.Errorf("direct config %s cidrs: %w", path, err)
-		}
-	}
-	for _, r := range cfg.Rules {
-		if err := b.addRule(r); err != nil {
-			return fmt.Errorf("direct config %s rules: %w", path, err)
-		}
-	}
-	return nil
+func badControl(s string) bool {
+	return strings.ContainsFunc(s, func(r rune) bool { return r < 0x20 || (r >= 0x7f && r <= 0x9f) || r == '\u2028' || r == '\u2029' })
 }
-
 func normalizeDirectDomain(raw string) (string, error) {
 	s := strings.ToLower(strings.TrimSpace(raw))
-	if s == "" {
-		return "", errors.New("empty domain")
-	}
-	if strings.ContainsAny(s, " \t\r\n/,") || strings.Contains(s, "://") {
+	if s == "" || badControl(s) || strings.ContainsAny(s, " \t/,:%?#[]") || strings.Contains(s, "://") {
 		return "", fmt.Errorf("invalid domain %q", raw)
 	}
-	suffix := false
-	switch {
-	case strings.HasPrefix(s, "*."):
-		suffix = true
-		s = s[2:]
-	case strings.HasPrefix(s, "+."):
-		suffix = true
-		s = s[2:]
-	case strings.HasPrefix(s, "."):
-		suffix = true
-		s = s[1:]
+	prefix := ""
+	if strings.HasPrefix(s, "*.") || strings.HasPrefix(s, "+.") {
+		s, prefix = s[2:], "+."
+	} else if strings.HasPrefix(s, ".") {
+		s, prefix = s[1:], "+."
 	}
-	s = strings.TrimSuffix(s, ".")
-	if s == "" || strings.Contains(s, "*") {
+	if s = strings.TrimSuffix(s, "."); s == "" || strings.ContainsAny(s, "*+") {
 		return "", fmt.Errorf("invalid domain %q", raw)
 	}
-	if suffix {
-		s = "+." + s
-	}
-	if _, err := trie.ValidAndSplitDomain(s); err != nil {
+	if _, err := trie.ValidAndSplitDomain(prefix + s); err != nil {
 		return "", fmt.Errorf("invalid domain %q: %w", raw, err)
 	}
-	return s, nil
+	return prefix + s, nil
 }
-
 func parseDirectCIDR(raw string) (netip.Prefix, error) {
 	s := strings.TrimSpace(raw)
-	if s == "" {
-		return netip.Prefix{}, errors.New("empty cidr")
-	}
 	if p, err := netip.ParsePrefix(s); err == nil {
+		if p.Addr().Is4In6() && p.Bits() >= 96 {
+			p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
+		}
 		return p.Masked(), nil
 	}
-	if a, err := netip.ParseAddr(s); err == nil {
+	if a, err := netip.ParseAddr(s); err == nil && a.Zone() == "" {
 		a = a.Unmap()
 		return netip.PrefixFrom(a, a.BitLen()), nil
 	}
 	return netip.Prefix{}, fmt.Errorf("invalid cidr or ip %q", raw)
 }
-
 func normalizeDirectRule(raw string) (string, error) {
 	s := strings.TrimSpace(raw)
-	if s == "" {
-		return "", errors.New("empty rule")
+	if s == "" || badControl(s) || strings.ContainsRune(s, '#') {
+		return "", fmt.Errorf("invalid rule %q", raw)
 	}
-	parts := strings.Split(s, ",")
-	for i := range parts {
-		parts[i] = strings.TrimSpace(parts[i])
+	var parts [4]string
+	n := 0
+	for p := range strings.SplitSeq(s, ",") {
+		if n == 4 {
+			return "", fmt.Errorf("invalid rule %q: too many fields", raw)
+		}
+		parts[n], n = strings.TrimSpace(p), n+1
 	}
-	if len(parts) < 2 || parts[0] == "" || parts[1] == "" {
-		return "", fmt.Errorf("invalid rule %q: want TYPE,PAYLOAD[,DIRECT][,no-resolve]", raw)
+	if n < 2 || parts[0] == "" || parts[1] == "" || strings.EqualFold(parts[0], "MATCH") {
+		return "", fmt.Errorf("invalid rule %q", raw)
 	}
-	kind := strings.ToUpper(parts[0])
-	if kind == "MATCH" {
-		return "", fmt.Errorf("rule %q: MATCH is not allowed in direct rules", raw)
-	}
-	parts[0] = kind
-
-	var tail []string
-	switch len(parts) {
-	case 2:
-		tail = []string{"DIRECT"}
-	case 3:
-		switch strings.ToUpper(parts[2]) {
-		case "", "DIRECT":
-			tail = []string{"DIRECT"}
-		case "NO-RESOLVE":
-			tail = []string{"DIRECT", "no-resolve"}
+	noResolve := ""
+	for i := 2; i < n; i++ {
+		switch u := strings.ToUpper(parts[i]); {
+		case i == 2 && (u == "" && n == 3 || u == "DIRECT"):
+		case (i == 2 && n == 3 || i == 3) && u == "NO-RESOLVE":
+			noResolve = ",no-resolve"
 		default:
-			return "", fmt.Errorf("rule %q must target DIRECT, got %q", raw, parts[2])
+			return "", fmt.Errorf("rule %q must target DIRECT, got %q", raw, parts[i])
 		}
-	case 4:
-		if strings.ToUpper(parts[2]) != "DIRECT" {
-			return "", fmt.Errorf("rule %q must target DIRECT, got %q", raw, parts[2])
-		}
-		if strings.ToLower(parts[3]) != "no-resolve" {
-			return "", fmt.Errorf("rule %q has unsupported option %q", raw, parts[3])
-		}
-		tail = []string{"DIRECT", "no-resolve"}
-	default:
-		return "", fmt.Errorf("invalid rule %q: too many fields", raw)
 	}
-	return strings.Join(append(parts[:2], tail...), ","), nil
+	return strings.ToUpper(parts[0]) + "," + parts[1] + ",DIRECT" + noResolve, nil
 }

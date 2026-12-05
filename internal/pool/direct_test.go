@@ -171,7 +171,11 @@ rules:
 		mustDevice(t, RoleExit, NetworkH2, "warp-exit-h2-1", "162.159.198.20", 443),
 	}
 	for _, tun := range []bool{true, false} {
-		raw, err := YAMLWithDirect(devices, tun, direct, 0)
+		l, err := NewLayout(devices)
+		if err != nil {
+			t.Fatalf("tun=%t layout: %v", tun, err)
+		}
+		raw, err := l.RenderYAML(RenderOptions{TUN: tun, Direct: direct})
 		if err != nil {
 			t.Fatalf("tun=%t yaml: %v", tun, err)
 		}
@@ -225,11 +229,15 @@ func TestMixedPortListensOnAllInterfaces(t *testing.T) {
 		mustDevice(t, RoleFront, NetworkH3, "warp-front-h3-1", "162.159.198.1", 4443),
 		mustDevice(t, RoleExit, NetworkH3, "warp-exit-h3-1", "162.159.198.2", 8443),
 	}
-	raw, err := YAML(devices, true)
+	l, err := NewLayout(devices)
 	if err != nil {
 		t.Fatal(err)
 	}
-	opened, err := YAMLWithDirect(devices, true, DirectRules{}, 1080)
+	raw, err := l.RenderYAML(RenderOptions{TUN: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opened, err := l.RenderYAML(RenderOptions{TUN: true, MixedPort: 1080})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -249,7 +257,7 @@ func TestMixedPortListensOnAllInterfaces(t *testing.T) {
 	if cfg.General.MixedPort != 1080 || !cfg.General.AllowLan || cfg.General.BindAddress != "*" {
 		t.Fatalf("inbound %+v", cfg.General.Inbound)
 	}
-	if _, err := YAMLWithDirect(devices, true, DirectRules{}, 65536); err == nil {
+	if _, err := l.RenderYAML(RenderOptions{TUN: true, MixedPort: 65536}); err == nil {
 		t.Fatal("expected out-of-range port to fail")
 	}
 }

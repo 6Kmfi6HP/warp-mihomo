@@ -1,6 +1,9 @@
 package pool
 
 import (
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 
@@ -87,8 +90,12 @@ func TestEnsureLayoutMigratesV041AndRestoresPartialRotation(t *testing.T) {
 	if got.Exits[oldExit.Name] != FrontGroupName(NetworkH2, 3) || got.Targets[NetworkH2] != newGroup {
 		t.Fatalf("restart lost old exit front dependency: %v, %v", got.Exits, got.Targets)
 	}
-	state, err := load(dir)
+	raw, err := os.ReadFile(filepath.Join(dir, "devices.json"))
 	if err != nil {
+		t.Fatal(err)
+	}
+	var state fileState
+	if err := json.Unmarshal(raw, &state); err != nil {
 		t.Fatal(err)
 	}
 	if len(state.Devices) != 3 {

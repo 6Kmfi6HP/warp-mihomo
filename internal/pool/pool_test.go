@@ -267,7 +267,11 @@ func TestYAMLParsesAsMihomo(t *testing.T) {
 		mustDevice(t, RoleExit, NetworkH3, "warp-exit-h3-3", "162.159.198.1", 8095),
 		mustDevice(t, RoleExit, NetworkH2, "warp-exit-h2-1", "162.159.198.20", 443),
 	}
-	raw, err := YAML(devices, true)
+	l, err := NewLayout(devices)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := l.RenderYAML(RenderOptions{TUN: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -369,13 +373,9 @@ func TestRenderYAMLWithUpstream(t *testing.T) {
 	}
 	C.SetHomeDir(t.TempDir())
 	opts := RenderOptions{TUN: true, MixedPort: 1080}
-	legacy, err := layout.YAML(opts.TUN, opts.Direct, opts.MixedPort)
+	disabled, err := layout.RenderYAML(opts)
 	if err != nil {
 		t.Fatal(err)
-	}
-	disabled, err := layout.RenderYAML(opts)
-	if err != nil || string(disabled) != string(legacy) {
-		t.Fatalf("disabled config differs from legacy: %v", err)
 	}
 	opts.Upstream = UpstreamProxy{Server: "proxy.example", Port: 1081, Username: "user: #", Password: "a\"b\\c"}
 	enabled, err := layout.RenderYAML(opts)

@@ -1,7 +1,4 @@
 // Package warp enrolls a Cloudflare WARP device as a MASQUE identity.
-// The registration flow matches worker/src/warp.ts: a curve25519 placeholder
-// registration, then a P-256 MASQUE enrollment. Calling it accepts the
-// Cloudflare terms of service.
 package warp
 
 import (
@@ -16,94 +13,63 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
+	"net/netip"
 	"regexp"
 	"strings"
 	"time"
 )
 
-const api = "https://api.cloudflareclient.com/v0a4471"
+const (
+	api                   = "https://api.cloudflareclient.com/v0a4471"
+	DefaultFallbackRegURL = "https://usque-register-server.pages.dev/0906?raw=true"
+)
 
-var headers = map[string]string{
-	"User-Agent":        "WARP for Android",
-	"CF-Client-Version": "a-6.35-4471",
-	"Content-Type":      "application/json; charset=UTF-8",
+var (
+	cfHdrs    = map[string]string{"User-Agent": "WARP for Android", "CF-Client-Version": "a-6.35-4471", "Content-Type": "application/json; charset=UTF-8"}
+	fbHdrs    = map[string]string{"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36", "Accept": "*/*", "Origin": "https://m2c.pages.dev", "Referer": "https://m2c.pages.dev/"}
+	pemHeader = regexp.MustCompile(`-----BEGIN [^-]+-----|-----END [^-]+-----`)
+)
+
+type Identity struct{ PrivateKey, PublicKey, IP, IPv6 string }
+type StatusError struct {
+	Code   int
+	Reason string
 }
 
-// Identity is the material mihomo's masque outbound needs. PrivateKey and
-// PublicKey are standard base64. PrivateKey is SEC1, which mihomo parses;
-// PublicKey is the peer SPKI.
-type Identity struct {
-	PrivateKey string
-	PublicKey  string
-	IP         string
-	IPv6       string
-}
-
-type account struct {
-	ID     string `json:"id"`
-	Token  string `json:"token"`
-	Config *struct {
-		Peers []struct {
-			PublicKey string `json:"public_key"`
-		} `json:"peers"`
-		Interface struct {
-			Addresses struct {
-				V4 string `json:"v4"`
-				V6 string `json:"v6"`
-			} `json:"addresses"`
-		} `json:"interface"`
-	} `json:"config"`
-	Errors []struct {
-		Message string `json:"message"`
-	} `json:"errors"`
-	Message string `json:"message"`
-}
-
-// TOSTimestamp is the timestamp Cloudflare stores when the client accepts the terms.
-func TOSTimestamp(now time.Time) string {
-	return now.UTC().Format("2006-01-02T15:04:05.000-07:00")
-}
-
-// Register enrolls one MASQUE device. name is stored on the Cloudflare account.
+func (e *StatusError) Error() string    { return e.Reason }
+func TOSTimestamp(now time.Time) string { return now.UTC().Format("2006-01-02T15:04:05.000-07:00") }
 func Register(ctx context.Context, name string) (Identity, error) {
 	return RegisterWithClient(ctx, http.DefaultClient, name)
 }
-
-// RegisterWithClient enrolls using the caller's HTTP transport.
 func RegisterWithClient(ctx context.Context, client *http.Client, name string) (Identity, error) {
-	wg := make([]byte, 32)
-	serial := make([]byte, 8)
-	if _, err := rand.Read(wg); err != nil {
+	var wg [32]byte
+	var serial [8]byte
+	if _, err := rand.Read(wg[:]); err != nil {
 		return Identity{}, err
 	}
-	if _, err := rand.Read(serial); err != nil {
+	if _, err := rand.Read(serial[:]); err != nil {
 		return Identity{}, err
 	}
-	body, err := json.Marshal(map[string]string{
-		"key":           base64.StdEncoding.EncodeToString(wg),
-		"install_id":    "",
-		"fcm_token":     "",
-		"tos":           TOSTimestamp(time.Now()),
-		"model":         "PC",
-		"serial_number": hex.EncodeToString(serial),
-		"os_version":    "",
-		"key_type":      "curve25519",
-		"tunnel_type":   "wireguard",
-		"locale":        "en_US",
-	})
-	if err != nil {
-		return Identity{}, err
+	var acc struct {
+		ID, Token string
+		Config    *struct {
+			Peers []struct {
+				PublicKey string `json:"public_key"`
+			}
+			Interface struct{ Addresses struct{ V4, V6 string } }
+		}
 	}
-	acc, err := cf(ctx, client, http.MethodPost, "/reg", "", body)
-	if err != nil {
+	if err := cf(ctx, client, http.MethodPost, "/reg", "", map[string]string{
+		"key": base64.StdEncoding.EncodeToString(wg[:]), "install_id": "", "fcm_token": "",
+		"tos": TOSTimestamp(time.Now()), "model": "PC", "serial_number": hex.EncodeToString(serial[:]),
+		"os_version": "", "key_type": "curve25519", "tunnel_type": "wireguard", "locale": "en_US",
+	}, &acc); err != nil {
 		return Identity{}, err
 	}
 	if acc.ID == "" || acc.Token == "" {
 		return Identity{}, fmt.Errorf("registration returned no device token")
 	}
-
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return Identity{}, err
@@ -116,60 +82,133 @@ func RegisterWithClient(ctx context.Context, client *http.Client, name string) (
 	if err != nil {
 		return Identity{}, err
 	}
-	patch, err := json.Marshal(map[string]string{
-		"key":         base64.StdEncoding.EncodeToString(spki),
-		"key_type":    "secp256r1",
-		"tunnel_type": "masque",
-		"name":        name,
-	})
-	if err != nil {
+	if err := cf(ctx, client, http.MethodPatch, "/reg/"+acc.ID, acc.Token, map[string]string{
+		"key": base64.StdEncoding.EncodeToString(spki), "key_type": "secp256r1", "tunnel_type": "masque", "name": name,
+	}, &acc); err != nil {
 		return Identity{}, err
 	}
-	enrolled, err := cf(ctx, client, http.MethodPatch, "/reg/"+acc.ID, acc.Token, patch)
-	if err != nil {
-		return Identity{}, err
-	}
-	if enrolled.Config == nil || len(enrolled.Config.Peers) == 0 || enrolled.Config.Peers[0].PublicKey == "" {
+	if acc.Config == nil || len(acc.Config.Peers) == 0 || acc.Config.Peers[0].PublicKey == "" {
 		return Identity{}, fmt.Errorf("enrollment returned no MASQUE peer")
 	}
-	ip, err := hostOnly(enrolled.Config.Interface.Addresses.V4)
+	return buildIdentity(base64.StdEncoding.EncodeToString(sec1), acc.Config.Peers[0].PublicKey,
+		acc.Config.Interface.Addresses.V4, acc.Config.Interface.Addresses.V6)
+}
+func cf(ctx context.Context, client *http.Client, method, path, token string, body, dst any) error {
+	raw, err := json.Marshal(body)
 	if err != nil {
-		return Identity{}, fmt.Errorf("enrollment v4: %w", err)
+		return err
 	}
-	ip6, err := hostOnly(enrolled.Config.Interface.Addresses.V6)
-	if err != nil {
-		return Identity{}, fmt.Errorf("enrollment v6: %w", err)
+	status, code, msg, err := doJSON(ctx, client, method, api+path, token, cfHdrs, raw, dst)
+	if err == nil && code/100 != 2 {
+		return &StatusError{Code: code, Reason: fmt.Sprintf("cloudflare %s: %s", status, msg)}
 	}
-	pub, err := pemBody(enrolled.Config.Peers[0].PublicKey)
+	return err
+}
+func RegisterFallback(ctx context.Context, url, name string) (Identity, error) {
+	return RegisterFallbackWithClient(ctx, http.DefaultClient, url, name)
+}
+func RegisterFallbackWithClient(ctx context.Context, client *http.Client, url, _ string) (Identity, error) {
+	var fr struct {
+		Success bool
+		Message string
+		Content struct {
+			PrivateKey     string `json:"private_key"`
+			EndpointPubKey string `json:"endpoint_pub_key"`
+			IPv4, IPv6     string
+		}
+	}
+	status, code, msg, err := doJSON(ctx, client, http.MethodGet, url, "", fbHdrs, nil, &fr)
 	if err != nil {
 		return Identity{}, err
 	}
-	return Identity{
-		PrivateKey: base64.StdEncoding.EncodeToString(sec1),
-		PublicKey:  pub,
-		IP:         ip,
-		IPv6:       ip6,
-	}, nil
+	if code/100 != 2 {
+		return Identity{}, fmt.Errorf("fallback register %s: %s", status, msg)
+	}
+	if !fr.Success {
+		if fr.Message != "" {
+			msg = fr.Message
+		}
+		return Identity{}, fmt.Errorf("fallback register: %s", msg)
+	}
+	if fr.Content.PrivateKey == "" {
+		return Identity{}, fmt.Errorf("fallback register: no private key")
+	}
+	if der, err := base64.StdEncoding.DecodeString(fr.Content.PrivateKey); err != nil {
+		return Identity{}, fmt.Errorf("fallback private key: %w", err)
+	} else if _, err = x509.ParseECPrivateKey(der); err != nil {
+		return Identity{}, fmt.Errorf("fallback private key: %w", err)
+	}
+	return buildIdentity(fr.Content.PrivateKey, fr.Content.EndpointPubKey, fr.Content.IPv4, fr.Content.IPv6)
 }
-
-func hostOnly(cidr string) (string, error) {
-	if cidr == "" {
-		return "", fmt.Errorf("empty address")
+func buildIdentity(priv, pubPEM, v4, v6 string) (Identity, error) {
+	ip, err := hostOnly(v4)
+	if err != nil {
+		return Identity{}, fmt.Errorf("ipv4: %w", err)
 	}
-	if ip, _, err := net.ParseCIDR(cidr); err == nil {
-		return ip.String(), nil
+	ip6, err := hostOnly(v6)
+	if err != nil {
+		return Identity{}, fmt.Errorf("ipv6: %w", err)
 	}
-	if net.ParseIP(cidr) == nil {
-		return "", fmt.Errorf("bad address %q", cidr)
+	pub, err := pemBody(pubPEM)
+	if err != nil {
+		return Identity{}, err
 	}
-	return cidr, nil
+	return Identity{PrivateKey: priv, PublicKey: pub, IP: ip, IPv6: ip6}, nil
 }
-
-var pemHeader = regexp.MustCompile(`-----BEGIN [^-]+-----|-----END [^-]+-----`)
-
-func pemBody(pem string) (string, error) {
-	s := strings.Join(strings.Fields(pemHeader.ReplaceAllString(pem, "")), "")
-	if s == "" {
+func doJSON(ctx context.Context, client *http.Client, method, url, bearer string, hdrs map[string]string, body []byte, dst any) (string, int, string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	var r io.Reader
+	if body != nil {
+		r = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, url, r)
+	if err != nil {
+		return "", 0, "", err
+	}
+	for k, v := range hdrs {
+		req.Header.Set(k, v)
+	}
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+	}
+	res, err := client.Do(req)
+	if err != nil {
+		return "", 0, "", err
+	}
+	defer res.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+	if err != nil {
+		return "", 0, "", err
+	}
+	msg := strings.TrimSpace(string(raw))
+	if len(msg) > 180 {
+		msg = msg[:180]
+	}
+	if msg == "" {
+		msg = "empty response"
+	}
+	if res.StatusCode/100 == 2 {
+		if err := json.Unmarshal(raw, dst); err != nil {
+			return "", 0, "", fmt.Errorf("response %s: %w", res.Status, err)
+		}
+		return res.Status, res.StatusCode, msg, nil
+	}
+	var errResp struct {
+		Message string
+		Errors  []struct{ Message string }
+	}
+	if json.Unmarshal(raw, &errResp) == nil {
+		if len(errResp.Errors) > 0 && errResp.Errors[0].Message != "" {
+			msg = errResp.Errors[0].Message
+		} else if errResp.Message != "" {
+			msg = errResp.Message
+		}
+	}
+	return res.Status, res.StatusCode, msg, nil
+}
+func pemBody(s string) (string, error) {
+	if s = strings.Join(strings.Fields(pemHeader.ReplaceAllString(s, "")), ""); s == "" {
 		return "", fmt.Errorf("empty endpoint public key")
 	}
 	if _, err := base64.StdEncoding.DecodeString(s); err != nil {
@@ -177,56 +216,14 @@ func pemBody(pem string) (string, error) {
 	}
 	return s, nil
 }
-
-func cf(ctx context.Context, client *http.Client, method, path, token string, body []byte) (account, error) {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, method, api+path, bytes.NewReader(body))
-	if err != nil {
-		return account{}, err
+func hostOnly(s string) (string, error) {
+	s = strings.TrimSpace(s)
+	if p, err := netip.ParsePrefix(s); err == nil {
+		return p.Addr().String(), nil
 	}
-	for k, v := range headers {
-		req.Header.Set(k, v)
+	a, err := netip.ParseAddr(s)
+	if err != nil || a.Zone() != "" {
+		return "", fmt.Errorf("invalid address %q", s)
 	}
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
-	res, err := client.Do(req)
-	if err != nil {
-		return account{}, err
-	}
-	defer res.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
-	if err != nil {
-		return account{}, err
-	}
-	var acc account
-	if jerr := json.Unmarshal(raw, &acc); jerr != nil && res.StatusCode/100 != 2 {
-		return account{}, fmt.Errorf("cloudflare %s: %s", res.Status, clip(raw))
-	}
-	if res.StatusCode/100 != 2 {
-		reason := acc.Message
-		if len(acc.Errors) > 0 && acc.Errors[0].Message != "" {
-			reason = acc.Errors[0].Message
-		}
-		if reason == "" {
-			reason = clip(raw)
-		}
-		return account{}, fmt.Errorf("cloudflare %s: %s", res.Status, reason)
-	}
-	if err := json.Unmarshal(raw, &acc); err != nil {
-		return account{}, fmt.Errorf("cloudflare %s: %w", res.Status, err)
-	}
-	return acc, nil
-}
-
-func clip(b []byte) string {
-	s := strings.TrimSpace(string(b))
-	if len(s) > 180 {
-		s = s[:180]
-	}
-	if s == "" {
-		return "empty response"
-	}
-	return s
+	return a.String(), nil
 }

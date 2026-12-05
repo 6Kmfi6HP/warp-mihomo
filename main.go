@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"net"
@@ -30,7 +31,7 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		usage()
+		fmt.Fprintln(os.Stderr, "usage: warp-mihomo <run|enroll|health|version> [flags]")
 		os.Exit(2)
 	}
 	var err error
@@ -40,16 +41,14 @@ func main() {
 	case "enroll":
 		err = enroll(os.Args[2:])
 	case "health":
-		err = doHealth()
-	case "version":
-		if len(os.Args) != 2 {
-			usage()
-			os.Exit(2)
+		var out string
+		if out, err = health.Check(); err == nil {
+			fmt.Println(out)
 		}
+	case "version":
 		fmt.Print(buildinfo.Text())
-		return
 	default:
-		usage()
+		fmt.Fprintln(os.Stderr, "usage: warp-mihomo <run|enroll|health|version> [flags]")
 		os.Exit(2)
 	}
 	if err != nil {
@@ -58,29 +57,12 @@ func main() {
 	}
 }
 
-func usage() {
-	fmt.Fprintln(os.Stderr, "usage: warp-mihomo run|enroll|health [-data dir] [-fronts-h3 n] [-exits-h3 n] [-fronts-h2 n] [-exits-h2 n] [-tun] [-mixed-port port] [-fallback-reg-url url] [-upstream-socks5 url]")
-	fmt.Fprintln(os.Stderr, "       warp-mihomo version")
-}
-
 type runOptions struct {
-	data      string
-	frontsH3  int
-	exitsH3   int
-	frontsH2  int
-	exitsH2   int
-	tun       bool
-	mixedPort int
-	upstream  pool.UpstreamProxy
-}
-
-func (o runOptions) spec() pool.Spec {
-	return pool.Spec{
-		FrontsH3: o.frontsH3,
-		ExitsH3:  o.exitsH3,
-		FrontsH2: o.frontsH2,
-		ExitsH2:  o.exitsH2,
-	}
+	pool.Spec
+	tun                              bool
+	mixedPort                        int
+	data, directFile, fallbackRegURL string
+	upstream                         pool.UpstreamProxy
 }
 
 func run(args []string) error {
@@ -88,10 +70,15 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
-	if os.Getenv("SKIP_SYSTEM_IPV6_CHECK") == "" {
-		os.Setenv("SKIP_SYSTEM_IPV6_CHECK", "1")
+	interval, err := parseRotateInterval(os.Getenv("WARP_ROTATE"), time.Hour)
+	if err != nil {
+		return err
 	}
-	direct, err := pool.LoadDirect(opts.data, os.Getenv("WARP_DIRECT"), os.Getenv("WARP_DIRECT_FILE"))
+	canary, err := rotationCanary()
+	if err != nil {
+		return err
+	}
+	direct, err := pool.LoadDirect(opts.data, os.Getenv("WARP_DIRECT"), opts.directFile)
 	if err != nil {
 		return err
 	}
@@ -100,15 +87,8 @@ func run(args []string) error {
 		return err
 	}
 	defer unlock()
-	interval, err := rotateEvery()
-	if err != nil {
-		return err
-	}
-	canary, err := rotationCanary()
-	if err != nil {
-		return err
-	}
-	layout, err := pool.EnsureLayout(opts.data, opts.spec(), enrollOne)
+	reg := newRegistrar(http.DefaultClient, opts.fallbackRegURL, 500*time.Millisecond)
+	layout, err := pool.EnsureLayout(opts.data, opts.Spec, func(name string) (warp.Identity, error) { return reg(context.Background(), name) })
 	if err != nil {
 		return err
 	}
@@ -116,65 +96,60 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
-	path := filepath.Join(opts.data, "mihomo.yaml")
+	cfgPath := filepath.Join(opts.data, "mihomo.yaml")
+	if err := pool.WriteConfig(cfgPath, raw); err != nil {
+		return err
+	}
 	C.SetHomeDir(opts.data)
-	fmt.Fprintf(os.Stderr, "mihomo %s devices %d (h3: %d fronts/%d exits, h2: %d fronts/%d exits) tun %t mixed-port %d\n", C.Version, len(layout.Devices), opts.frontsH3, opts.exitsH3, opts.frontsH2, opts.exitsH2, opts.tun, opts.mixedPort)
-	if opts.upstream.Enabled() {
-		fmt.Fprintf(os.Stderr, "upstream %s (front=h2)\n", opts.upstream.Redacted())
-	}
-	if len(direct.Domains) > 0 || len(direct.CIDRs) > 0 || len(direct.Rules) > 0 {
-		fmt.Fprintf(os.Stderr, "direct bypass: %d domains, %d cidrs, %d rules\n", len(direct.Domains), len(direct.CIDRs), len(direct.Rules))
-	}
-	cfg, err := executor.ParseWithBytes(raw)
-	if err != nil {
+	C.SetConfig(cfgPath)
+	if err := hub.Parse(nil); err != nil {
 		return err
 	}
-	runtime, err := reload.Configure(cfg, raw, layout)
-	if err != nil {
-		return err
-	}
-	hub.ApplyConfig(cfg)
-	defer executor.Shutdown()
 	if err := ensureMixed(opts.mixedPort); err != nil {
 		return err
 	}
-	if err := pool.WriteConfig(path, raw); err != nil {
-		fmt.Fprintf(os.Stderr, "write live mihomo.yaml: %v\n", err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
+	defer executor.Shutdown()
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 	var workers sync.WaitGroup
-	defer func() {
-		cancel()
-		workers.Wait()
-	}()
 	if interval > 0 {
-		client := http.DefaultClient
-		if opts.tun {
-			client = markedRegistrationClient(func(ctx context.Context, network, address string, mark int) (net.Conn, error) {
-				return dialer.DialContext(ctx, network, address, dialer.WithRoutingMark(mark), dialer.WithResolver(resolver.ProxyServerHostResolver))
-			})
-			defer client.CloseIdleConnections()
+		cfg, err := executor.ParseWithPath(cfgPath)
+		if err != nil {
+			return err
+		}
+		rt, err := reload.Configure(cfg, raw, layout)
+		if err != nil {
+			return err
 		}
 		r := &rotation{
-			layout: layout, inventory: layout.Clone(), nextID: layout.NextGeneration(),
 			data: opts.data, tun: opts.tun, mixedPort: opts.mixedPort, direct: direct, upstream: opts.upstream,
-			canary: canary, runtime: runtime,
-			register: func(ctx context.Context, name string) (warp.Identity, error) {
-				return registerOnce(ctx, client, fallbackRegURL, name)
-			},
-			probe: reload.ProbeNode,
+			canary: canary, regGap: 500 * time.Millisecond, nextID: layout.NextGeneration(),
+			layout: layout, inventory: layout.Clone(), runtime: rt,
+			register: newRegistrar(markedRegistrationClient(nil), opts.fallbackRegURL, 0), probe: reload.ProbeNode,
 		}
 		workers.Add(2)
 		go func() { defer workers.Done(); r.run(ctx, interval) }()
 		go func() { defer workers.Done(); r.reapLoop(ctx, interval) }()
 	}
-	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
-	defer signal.Stop(sig)
-	<-sig
+	<-ctx.Done()
+	workers.Wait()
 	return nil
 }
-
+func newRegistrar(client *http.Client, fallback string, gap time.Duration) func(context.Context, string) (warp.Identity, error) {
+	var mu sync.Mutex
+	var last time.Time
+	return func(ctx context.Context, name string) (warp.Identity, error) {
+		if gap > 0 {
+			mu.Lock()
+			if w := gap - time.Since(last); w > 0 {
+				time.Sleep(w)
+			}
+			last = time.Now()
+			mu.Unlock()
+		}
+		return registerOnce(ctx, client, fallback, name)
+	}
+}
 func enroll(args []string) error {
 	opts, err := flags("enroll", args)
 	if err != nil {
@@ -185,185 +160,126 @@ func enroll(args []string) error {
 		return err
 	}
 	defer unlock()
-	devices, err := pool.Ensure(opts.data, opts.spec(), enrollOne)
+	reg := newRegistrar(http.DefaultClient, opts.fallbackRegURL, 500*time.Millisecond)
+	devs, err := pool.Ensure(opts.data, opts.Spec, func(name string) (warp.Identity, error) { return reg(context.Background(), name) })
 	if err != nil {
 		return err
 	}
-	fmt.Printf("enrolled %d devices\n", len(devices))
+	fmt.Printf("enrolled %d WARP devices in %s\n", len(devs), opts.data)
 	return nil
 }
-
-func doHealth() error {
-	line, err := health.Check()
-	if err != nil {
-		return err
-	}
-	fmt.Println(line)
-	return nil
-}
-
-var (
-	enrollMu   sync.Mutex
-	lastEnroll time.Time
-)
-
-// fallbackRegURL is set from -fallback-reg-url / WARP_FALLBACK_REG_URL.
-// Empty disables the fallback.
-var fallbackRegURL = warp.DefaultFallbackRegURL
-
 func markedRegistrationClient(dial func(context.Context, string, string, int) (net.Conn, error)) *http.Client {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.Proxy = nil
-	transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
-		return dial(ctx, network, address, int(dialer.DefaultRoutingMark.Load()))
+	if dial == nil {
+		dial = func(ctx context.Context, netw, addr string, mark int) (net.Conn, error) {
+			return dialer.DialContext(ctx, netw, addr, dialer.WithRoutingMark(mark))
+		}
 	}
-	return &http.Client{Transport: transport}
+	return &http.Client{Transport: &http.Transport{
+		DialContext: func(ctx context.Context, netw, addr string) (net.Conn, error) {
+			return dial(ctx, netw, addr, int(dialer.DefaultRoutingMark.Load()))
+		},
+	}}
 }
-
 func registerOnce(ctx context.Context, client *http.Client, fallback, name string) (warp.Identity, error) {
 	id, err := warp.RegisterWithClient(ctx, client, name)
-	if err == nil || fallback == "" || !strings.Contains(err.Error(), "cloudflare 429") {
+	var st *warp.StatusError
+	if err == nil || fallback == "" || !(errors.As(err, &st) && st.Code == http.StatusTooManyRequests) {
 		return id, err
 	}
-	id, fallbackErr := warp.RegisterFallbackWithClient(ctx, client, fallback, name)
-	if fallbackErr != nil {
-		return id, fmt.Errorf("%w (fallback: %v)", err, fallbackErr)
+	if id, fbErr := warp.RegisterFallbackWithClient(ctx, client, fallback, name); fbErr != nil {
+		return id, fmt.Errorf("%w (fallback: %v)", err, fbErr)
+	} else {
+		return id, nil
 	}
-	return id, nil
 }
-
-func enrollOne(name string) (warp.Identity, error) {
-	enrollMu.Lock()
-	defer enrollMu.Unlock()
-	const minGap = 500 * time.Millisecond
-	if !lastEnroll.IsZero() {
-		if wait := minGap - time.Since(lastEnroll); wait > 0 {
-			time.Sleep(wait)
-		}
-	}
-	var err error
-	for attempt := range 3 {
-		if attempt > 0 {
-			time.Sleep(time.Duration(attempt) * 15 * time.Second)
-		}
-		var id warp.Identity
-		id, err = warp.Register(context.Background(), name)
-		lastEnroll = time.Now()
-		if err == nil {
-			return id, nil
-		}
-		if !strings.Contains(err.Error(), "cloudflare 429") {
-			return warp.Identity{}, err
-		}
-		fmt.Fprintf(os.Stderr, "enroll %s rate-limited, retrying (%d/2)...\n", name, attempt+1)
-		if fallbackRegURL == "" {
-			continue
-		}
-		fbID, fbErr := warp.RegisterFallback(context.Background(), fallbackRegURL, name)
-		if fbErr == nil {
-			fmt.Fprintf(os.Stderr, "enroll %s enrolled via fallback registration\n", name)
-			return fbID, nil
-		}
-		fmt.Fprintf(os.Stderr, "enroll %s fallback failed: %v\n", name, fbErr)
-	}
-	return warp.Identity{}, err
-}
-
 func flags(name string, args []string) (runOptions, error) {
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
-	fs.SetOutput(os.Stderr)
-	data := fs.String("data", getenv("WARP_DATA", "data"), "state directory")
-	frontsH3 := fs.Int("fronts-h3", getenvInt("WARP_FRONTS_H3", 2), "H3 front devices in the H3 front pool")
-	exitsH3 := fs.Int("exits-h3", getenvInt("WARP_EXITS_H3", 3), "H3 exit devices in warp-pool")
-	frontsH2 := fs.Int("fronts-h2", getenvInt("WARP_FRONTS_H2", 1), "H2 front devices in the H2 front pool")
-	exitsH2 := fs.Int("exits-h2", getenvInt("WARP_EXITS_H2", 1), "H2 exit devices in warp-pool")
-	tun := fs.Bool("tun", getenvBool("WARP_TUN", true), "enable TUN")
-	mixedPort := fs.Int("mixed-port", 0, "HTTP and SOCKS5 listen port (0 disables; default 1080 from WARP_MIXED_PORT)")
-	fallback := fs.String("fallback-reg-url", getenv("WARP_FALLBACK_REG_URL", warp.DefaultFallbackRegURL), "browser-style registration endpoint used when Cloudflare answers 429 (\"off\" disables)")
-	var upstreamURL string
+	o := runOptions{tun: true, mixedPort: 1080, Spec: pool.Spec{FrontsH3: 2, ExitsH3: 3, FrontsH2: 1, ExitsH2: 1}}
+	var fallbackStr, upstreamURL string
+	fs.StringVar(&o.data, "data", envOr("WARP_DATA", "/var/lib/warp-mihomo"), "state directory")
+	fs.IntVar(&o.FrontsH3, "fronts-h3", o.FrontsH3, "H3 front count")
+	fs.IntVar(&o.ExitsH3, "exits-h3", o.ExitsH3, "H3 exit count")
+	fs.IntVar(&o.FrontsH2, "fronts-h2", o.FrontsH2, "H2 front count")
+	fs.IntVar(&o.ExitsH2, "exits-h2", o.ExitsH2, "H2 exit count")
+	fs.StringVar(&fallbackStr, "fallback-reg-url", envOr("WARP_FALLBACK_REG_URL", warp.DefaultFallbackRegURL), "429 fallback URL")
 	if name == "run" {
-		upstreamURL = os.Getenv("WARP_UPSTREAM_SOCKS5")
-		fs.Func("upstream-socks5", "upstream SOCKS5 `URL` (defaults to WARP_UPSTREAM_SOCKS5; off disables)", func(value string) error {
-			upstreamURL = value
-			return nil
-		})
+		fs.BoolVar(&o.tun, "tun", o.tun, "enable TUN")
+		fs.IntVar(&o.mixedPort, "mixed-port", o.mixedPort, "mixed HTTP/SOCKS5 port")
+		fs.StringVar(&o.directFile, "direct-file", os.Getenv("WARP_DIRECT_FILE"), "direct rules YAML")
+		fs.StringVar(&upstreamURL, "upstream-socks5", os.Getenv("WARP_UPSTREAM_SOCKS5"), "upstream SOCKS5 URL")
 	}
 	if err := fs.Parse(args); err != nil {
 		return runOptions{}, err
 	}
-	port := *mixedPort
-	if !mixedPortSet(fs) {
+	set := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	if name == "run" && !set["tun"] {
 		var err error
-		port, err = mixedPortFromEnv()
+		if o.tun, err = envBool("WARP_TUN", true); err != nil {
+			return runOptions{}, err
+		}
+	}
+	for _, iv := range []struct {
+		flag, env string
+		dst       *int
+		runOnly   bool
+	}{
+		{"mixed-port", "WARP_MIXED_PORT", &o.mixedPort, true},
+		{"fronts-h3", "WARP_FRONTS_H3", &o.FrontsH3, false}, {"exits-h3", "WARP_EXITS_H3", &o.ExitsH3, false},
+		{"fronts-h2", "WARP_FRONTS_H2", &o.FrontsH2, false}, {"exits-h2", "WARP_EXITS_H2", &o.ExitsH2, false},
+	} {
+		if v := strings.TrimSpace(os.Getenv(iv.env)); (!iv.runOnly || name == "run") && !set[iv.flag] && v != "" {
+			n, err := strconv.Atoi(v)
+			if err != nil {
+				return runOptions{}, fmt.Errorf("%s=%q: %w", iv.env, v, err)
+			}
+			*iv.dst = n
+		}
+	}
+	if name == "run" {
+		if o.mixedPort < 0 || o.mixedPort > 65535 {
+			return runOptions{}, fmt.Errorf("mixed port %d out of range", o.mixedPort)
+		}
+		up, err := pool.ParseUpstreamSOCKS5(upstreamURL)
 		if err != nil {
 			return runOptions{}, err
 		}
-	} else if port < 0 || port > 65535 {
-		return runOptions{}, fmt.Errorf("mixed port %d out of range", port)
-	}
-	upstream, err := pool.ParseUpstreamSOCKS5(upstreamURL)
-	if err != nil {
-		return runOptions{}, err
-	}
-	if err := upstream.ValidateNotLoopback(port); err != nil {
-		return runOptions{}, err
-	}
-	fallbackRegURL = normalizeFallback(*fallback)
-	return runOptions{
-		data:      *data,
-		frontsH3:  *frontsH3,
-		exitsH3:   *exitsH3,
-		frontsH2:  *frontsH2,
-		exitsH2:   *exitsH2,
-		tun:       *tun,
-		mixedPort: port,
-		upstream:  upstream,
-	}, nil
-}
-
-func mixedPortSet(fs *flag.FlagSet) bool {
-	set := false
-	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "mixed-port" {
-			set = true
+		if err := up.ValidateNotLoopback(o.mixedPort); err != nil {
+			return runOptions{}, err
 		}
-	})
-	return set
+		o.upstream = up
+	}
+	o.fallbackRegURL = normalizeFallback(fallbackStr)
+	return o, nil
 }
-
-// ensureMixed fails startup when an enabled mixed listener is not accepting TCP.
-// Mihomo logs a bind error and keeps running; UDP bind failure also closes the TCP listener.
-func ensureMixed(port int) error {
-	if port == 0 {
-		return nil
-	}
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), 2*time.Second)
-	if err != nil {
-		return fmt.Errorf("mixed port %d is not listening: %w", port, err)
-	}
-	return conn.Close()
-}
-
-func mixedPortFromEnv() (int, error) {
-	v := os.Getenv("WARP_MIXED_PORT")
-	if v == "" {
-		return 1080, nil
-	}
-	n, err := strconv.Atoi(v)
-	if err != nil || n < 0 || n > 65535 {
-		return 0, fmt.Errorf("WARP_MIXED_PORT must be an integer from 0 to 65535")
-	}
-	return n, nil
-}
-
-func getenv(key, fallback string) string {
-	if v := os.Getenv(key); v != "" {
+func envOr(k, def string) string {
+	if v, ok := os.LookupEnv(k); ok {
 		return v
 	}
-	return fallback
+	return def
 }
-
-// normalizeFallback maps the disable spellings of -fallback-reg-url to "".
+func envBool(k string, def bool) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(k))) {
+	case "":
+		return def, nil
+	case "1", "true", "yes", "on":
+		return true, nil
+	case "0", "false", "no", "off":
+		return false, nil
+	default:
+		return false, fmt.Errorf("%s=%q: invalid bool", k, os.Getenv(k))
+	}
+}
+func ensureMixed(port int) error {
+	if port <= 0 {
+		return nil
+	}
+	c, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), time.Second)
+	if err != nil {
+		return fmt.Errorf("mixed-port %d failed to listen: %w", port, err)
+	}
+	return c.Close()
+}
 func normalizeFallback(v string) string {
 	switch strings.ToLower(strings.TrimSpace(v)) {
 	case "", "off", "none", "disabled", "0":
@@ -371,44 +287,22 @@ func normalizeFallback(v string) string {
 	}
 	return strings.TrimSpace(v)
 }
-
-func getenvInt(key string, fallback int) int {
-	v := os.Getenv(key)
-	if v == "" {
-		return fallback
-	}
-	n, err := strconv.Atoi(v)
-	if err != nil {
-		return fallback
-	}
-	return n
+func rotationCanary() (time.Duration, error) {
+	return parseRotateInterval(os.Getenv("WARP_ROTATE_CANARY"), 15*time.Second)
 }
-
-func getenvBool(key string, fallback bool) bool {
-	switch os.Getenv(key) {
+func parseRotateInterval(raw string, fallback time.Duration) (time.Duration, error) {
+	switch v := strings.ToLower(strings.TrimSpace(raw)); v {
 	case "":
-		return fallback
-	case "0", "false", "no":
-		return false
-	default:
-		return true
-	}
-}
-
-func rotateEvery() (time.Duration, error) {
-	switch v := os.Getenv("WARP_ROTATE"); v {
-	case "":
-		return time.Hour, nil
-	case "0":
+		return fallback, nil
+	case "0", "off", "false":
 		return 0, nil
 	default:
 		d, err := time.ParseDuration(v)
-		if err != nil {
-			return 0, fmt.Errorf("WARP_ROTATE: %w", err)
-		}
-		if d < 0 {
-			return 0, fmt.Errorf("WARP_ROTATE must be >= 0")
+		if err != nil || d < 0 {
+			return 0, fmt.Errorf("duration must be >= 0, got %q", v)
 		}
 		return d, nil
 	}
 }
+
+var _ = resolver.DefaultResolver

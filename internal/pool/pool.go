@@ -1,20 +1,18 @@
-// Package pool stores WARP identities and renders a dual-protocol mihomo config:
-// dedicated H3 (QUIC+BBR) and H2 front load-balance pools, matching H3/H2 exit
-// devices dialing through their respective front pool, and one unified
-// warp-pool load-balancing across all H3 and H2 exits behind a TUN.
+// Package pool stores WARP identities and renders dual-track mihomo configs.
 package pool
 
 import (
-	"crypto/rand"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math/big"
-	"net/netip"
+	"maps"
+	"math"
+	"math/bits"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -23,72 +21,32 @@ import (
 )
 
 const (
-	RoleFront = "front"
-	RoleExit  = "exit"
-
-	NetworkH2 = "h2"
-	NetworkH3 = "h3"
-
-	FrontName       = "warp-front"
-	FrontPoolName   = "warp-front-pool"
-	FrontH3PoolName = "warp-front-h3-pool"
-	FrontH2PoolName = "warp-front-h2-pool"
-	PoolName        = "warp-pool"
-
-	maxTrackFronts = 16
-	maxTrackExits  = 16
+	RoleFront, RoleExit                        = "front", "exit"
+	NetworkH2, NetworkH3                       = "h2", "h3"
+	FrontName                                  = "warp-front"
+	FrontH3PoolName, FrontH2PoolName, PoolName = "warp-front-h3-pool", "warp-front-h2-pool", "warp-pool"
 )
 
-// masquePorts are the TCP/UDP ports Cloudflare WARP MASQUE endpoints listen on.
-// Non-443 ports are listed first so H3 fronts avoid occasional 443 slow handshakes
-// before falling back to 443.
 var masquePorts = []int{4443, 8443, 500, 1701, 4500, 8095, 443}
 
-// h3Octets are the Cloudflare WARP anycast IPv4 octets confirmed to serve H3/QUIC.
-var h3Octets = []int{1, 2}
-
-// Spec describes how many front and exit devices to maintain on each protocol track.
-type Spec struct {
-	FrontsH3 int
-	ExitsH3  int
-	FrontsH2 int
-	ExitsH2  int
-}
-
-// Plan separates a single generation's devices by protocol track and role.
-type Plan struct {
-	Gen      int
-	FrontsH3 []Device
-	ExitsH3  []Device
-	FrontsH2 []Device
-	ExitsH2  []Device
-}
-
-// Device is one enrolled MASQUE identity plus the anycast address it dials.
-type Device struct {
-	Role       string `json:"role"`
-	Network    string `json:"network,omitempty"`
-	Name       string `json:"name"`
-	Generation int    `json:"generation,omitempty"`
-	PrivateKey string `json:"privateKey"`
-	PublicKey  string `json:"publicKey"`
-	IP         string `json:"ip"`
-	IPv6       string `json:"ipv6"`
-	Server     string `json:"server"`
-	Port       int    `json:"port"`
-}
-
-// Registrar enrolls one new device. name is the Cloudflare device name.
+type Spec struct{ FrontsH3, ExitsH3, FrontsH2, ExitsH2 int }
 type Registrar func(name string) (warp.Identity, error)
-
+type Device struct {
+	Role, Network, Name, PrivateKey, PublicKey, IP, IPv6, Server string
+	Generation, Port                                             int
+}
 type fileState struct {
 	Devices          []Device `json:"devices"`
 	ActiveGeneration *int     `json:"activeGeneration,omitempty"`
 	Layout           *Layout  `json:"layout,omitempty"`
 }
+type Layout struct {
+	Devices    []Device            `json:"-"`
+	Targets    map[string]string   `json:"targets"`
+	FrontPools map[string][]string `json:"frontPools"`
+	Exits      map[string]string   `json:"exits"`
+}
 
-// Lock holds the state directory so two processes cannot enroll or run at once.
-// The caller keeps it until the process exits.
 func Lock(dir string) (func(), error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
@@ -98,621 +56,487 @@ func Lock(dir string) (func(), error) {
 		return nil, err
 	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		f.Close()
+		_ = f.Close()
 		return nil, fmt.Errorf("another warp-mihomo holds %s: %w", dir, err)
 	}
-	return func() {
-		syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-		f.Close()
-	}, nil
+	return func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN); _ = f.Close() }, nil
 }
-
-// Ensure loads identities from dir and enrolls only the deficit per track and role.
-// Generations other than the active one are removed: a restart has no live
-// sessions, and an uncommitted rotation must not keep its addresses.
-// The directory lock must already be held.
+func (s Spec) validate() error {
+	for _, t := range [2][2]int{{s.FrontsH3, s.ExitsH3}, {s.FrontsH2, s.ExitsH2}} {
+		if t[0] < 0 || t[0] > 16 || t[1] < 0 || t[1] > 16 || (t[0] == 0) != (t[1] == 0) {
+			return errors.New("track counts invalid")
+		}
+	}
+	if 2*s.FrontsH3+s.ExitsH3+1 > 2*len(masquePorts) || s.ExitsH3+s.ExitsH2 == 0 {
+		return errors.New("invalid protocol track budget")
+	}
+	return nil
+}
 func Ensure(dir string, spec Spec, reg Registrar) ([]Device, error) {
-	if err := spec.validate(); err != nil {
-		return nil, err
+	l, gen, useLayout, err := ensure(dir, spec, reg, false)
+	if err != nil || useLayout {
+		return l.Devices, err
 	}
-	state, err := load(dir)
+	out := slices.Clone(l.Devices)
+	slices.SortFunc(out, func(a, b Device) int {
+		na, nb := deviceNetwork(a), deviceNetwork(b)
+		return cmp.Or(cmp.Compare(b.Role, a.Role), cmp.Compare(nb, na),
+			cmp.Compare(deviceRoleIndex(a.Name, a.Role, na, gen), deviceRoleIndex(b.Name, b.Role, nb, gen)), cmp.Compare(a.Name, b.Name))
+	})
+	return out, nil
+}
+func EnsureLayout(dir string, spec Spec, reg Registrar) (Layout, error) {
+	l, _, _, err := ensure(dir, spec, reg, true)
+	return l, err
+}
+func ensure(dir string, spec Spec, reg Registrar, asLayout bool) (l Layout, gen int, useLayout bool, err error) {
+	if err = spec.validate(); err != nil {
+		return
+	}
+	var st fileState
+	if raw, rErr := os.ReadFile(filepath.Join(dir, "devices.json")); rErr != nil && !errors.Is(rErr, os.ErrNotExist) {
+		return Layout{}, 0, false, fmt.Errorf("devices.json: %w", rErr)
+	} else if len(raw) > 0 {
+		if err = json.Unmarshal(raw, &st); err != nil {
+			return Layout{}, 0, false, fmt.Errorf("devices.json: %w", err)
+		}
+		for i := range st.Devices {
+			st.Devices[i].Network = deviceNetwork(st.Devices[i])
+		}
+	}
+	if st.Layout != nil {
+		l, useLayout, l.Devices = st.Layout.Clone(), true, st.Devices
+		l.Compact()
+		if err = validateLayout(l); err != nil {
+			return Layout{}, 0, false, err
+		}
+		gen = l.NextGeneration()
+	} else {
+		if st.ActiveGeneration != nil {
+			gen = *st.ActiveGeneration
+		}
+		l, useLayout = layoutFromDevices(slices.DeleteFunc(slices.Clone(st.Devices), func(d Device) bool { return d.Generation != gen }), gen), asLayout
+	}
+	dirty := len(l.Devices) != len(st.Devices)
+	ep, err := newEndpointPool(l.Devices, gen)
 	if err != nil {
-		return nil, err
+		return Layout{}, 0, false, err
 	}
-	if state.Layout != nil {
-		layout, err := ensureLayout(dir, state, spec, reg)
-		return layout.Devices, err
-	}
-	gen := activeGeneration(state)
-	kept := make([]Device, 0, len(state.Devices))
-	dropped := false
-	for _, dev := range state.Devices {
-		if dev.Generation == gen {
-			kept = append(kept, dev)
+	for _, tr := range [2]struct {
+		net  string
+		f, e int
+	}{{NetworkH2, spec.FrontsH2, spec.ExitsH2}, {NetworkH3, spec.FrontsH3, spec.ExitsH3}} {
+		fronts, exits := slices.Clone(l.FrontPools[l.Targets[tr.net]]), l.TrackExits(tr.net)
+		if len(fronts) == tr.f && len(exits) == tr.e {
 			continue
 		}
-		dropped = true
-	}
-	if dropped {
-		state.Devices = kept
-		if err := save(dir, state); err != nil {
-			return nil, err
+		dirty = true
+		g := l.Targets[tr.net]
+		if g == "" || (st.Layout != nil && tr.f != len(fronts)) {
+			g = FrontGroupName(tr.net, gen)
+		}
+		for i, exit := range exits {
+			if i >= tr.e || tr.f == 0 {
+				delete(l.Exits, exit)
+			} else {
+				l.Exits[exit] = g
+			}
+		}
+		if tr.f == 0 {
+			delete(l.Targets, tr.net)
+			continue
+		}
+		l.Targets[tr.net], l.FrontPools[g] = g, fronts[:min(len(fronts), tr.f)]
+		roles := append(slices.Repeat([]string{RoleFront}, max(0, tr.f-len(fronts))), slices.Repeat([]string{RoleExit}, max(0, tr.e-len(exits)))...)
+		devs, allocErr := allocDevices(&ep, l.Devices, tr.net, gen, roles, reg)
+		if allocErr != nil {
+			if st.Layout == nil && (len(devs) > 0 || dirty) {
+				_ = save(dir, fileState{Devices: append(l.Devices, devs...), ActiveGeneration: st.ActiveGeneration})
+			}
+			return Layout{}, 0, false, allocErr
+		}
+		l.Devices = append(l.Devices, devs...)
+		for _, d := range devs {
+			if d.Role == RoleFront {
+				l.FrontPools[g] = append(l.FrontPools[g], d.Name)
+			} else {
+				l.Exits[d.Name] = g
+			}
 		}
 	}
-	endpoints, err := newEndpointPool(state.Devices, gen)
-	if err != nil {
-		return nil, err
+	l.Compact()
+	if err = validateLayout(l); err != nil {
+		return Layout{}, 0, false, err
 	}
-	targets := []struct {
-		role string
-		net  string
-		want int
-	}{
-		{RoleFront, NetworkH3, spec.FrontsH3},
-		{RoleExit, NetworkH3, spec.ExitsH3},
-		{RoleFront, NetworkH2, spec.FrontsH2},
-		{RoleExit, NetworkH2, spec.ExitsH2},
-	}
-	for _, t := range targets {
-		if err := enrollTrackDeficit(dir, &state, gen, t.role, t.net, t.want, endpoints, reg); err != nil {
-			return nil, err
+	if dirty {
+		stOut := fileState{Devices: l.Devices, ActiveGeneration: st.ActiveGeneration}
+		if useLayout {
+			stOut.Layout = &l
 		}
+		err = save(dir, stOut)
 	}
-	return selectGeneration(state.Devices, gen, spec)
+	return l, gen, useLayout, err
 }
-
-func (s Spec) validate() error {
-	if err := validateTrack("h3", s.FrontsH3, s.ExitsH3); err != nil {
-		return err
-	}
-	if err := validateTrack("h2", s.FrontsH2, s.ExitsH2); err != nil {
-		return err
-	}
-	if needed, available := 2*s.FrontsH3+s.ExitsH3+1, len(h3Octets)*len(masquePorts); needed > available {
-		return fmt.Errorf("h3 requires %d endpoints for active devices, draining fronts and one new exit, have %d", needed, available)
-	}
-	if s.ExitsH3+s.ExitsH2 == 0 {
-		return errors.New("at least one protocol track (h3 or h2) must be enabled")
-	}
-	return nil
-}
-
-func validateTrack(label string, fronts, exits int) error {
-	if fronts < 0 || fronts > maxTrackFronts {
-		return fmt.Errorf("%s fronts must be 0-%d, got %d", label, maxTrackFronts, fronts)
-	}
-	if exits < 0 || exits > maxTrackExits {
-		return fmt.Errorf("%s exits must be 0-%d, got %d", label, maxTrackExits, exits)
-	}
-	if (fronts == 0) != (exits == 0) {
-		return fmt.Errorf("%s fronts (%d) and exits (%d) must both be 0 or both >= 1", label, fronts, exits)
-	}
-	return nil
-}
-
-func enrollTrackDeficit(dir string, state *fileState, gen int, role, network string, want int, endpoints *endpointPool, reg Registrar) error {
-	have := countGenerationRoleNetwork(state.Devices, gen, role, network)
-	for have < want {
-		name := nextRoleName(state.Devices, gen, role, network)
-		server, port, err := endpoints.pickEndpoint(network)
-		if err != nil {
-			return err
+func layoutFromDevices(devices []Device, gen int) Layout {
+	l := Layout{Devices: slices.Clone(devices), Targets: map[string]string{}, FrontPools: map[string][]string{}, Exits: map[string]string{}}
+	for _, d := range devices {
+		net := deviceNetwork(d)
+		g := FrontGroupName(net, gen)
+		if d.Role == RoleFront {
+			l.Targets[net], l.FrontPools[g] = g, append(l.FrontPools[g], d.Name)
+		} else {
+			l.Exits[d.Name] = g
 		}
-		id, err := reg(name)
-		if err != nil {
-			return fmt.Errorf("enroll %s: %w", name, err)
-		}
-		dev, err := buildDevice(role, network, name, gen, id, server, port)
-		if err != nil {
-			return err
-		}
-		state.Devices = append(state.Devices, dev)
-		if err := save(dir, *state); err != nil {
-			return err
-		}
-		have++
 	}
-	return nil
-}
-
-type endpointKey struct {
-	octet int
-	port  int
+	return l
 }
 
 type endpointPool struct {
-	h2Octets map[int]bool
-	usedPair map[endpointKey]bool
-	allPorts map[int]int
-	genPorts map[int]int
+	h2Used   [4]uint64
+	used     map[[2]int]bool
+	h3Cnt    [3]int
+	all, gen [7]int
 }
 
-func newEndpointPool(devices []Device, gen int) (*endpointPool, error) {
-	h2Octets := map[int]bool{}
-	usedPair := map[endpointKey]bool{}
-	allPorts := make(map[int]int, len(masquePorts))
-	genPorts := make(map[int]int, len(masquePorts))
-
+func newEndpointPool(devices []Device, gen int) (endpointPool, error) {
+	p := endpointPool{used: make(map[[2]int]bool, len(devices))}
 	for _, d := range devices {
-		octet, err := parseWarpOctet(d)
-		if err != nil {
-			return nil, err
+		host, ok := strings.CutPrefix(d.Server, "162.159.198.")
+		oct, err := strconv.Atoi(host)
+		net := deviceNetwork(d)
+		if !ok || err != nil || strconv.Itoa(oct) != host || oct < 1 || oct > 254 || d.Port < 1 || d.Port > 65535 ||
+			(net == NetworkH3 && oct > 2) || (net == NetworkH2 && oct >= 3 && p.h2Used[oct>>6]&(1<<(oct&63)) != 0) || p.used[[2]int{oct, d.Port}] {
+			return p, fmt.Errorf("device %s invalid or duplicate endpoint %q:%d", d.Name, d.Server, d.Port)
 		}
-		pair := endpointKey{octet: octet, port: d.Port}
-		if usedPair[pair] {
-			return nil, fmt.Errorf("duplicate endpoint 162.159.198.%d:%d", octet, d.Port)
+		p.used[[2]int{oct, d.Port}] = true
+		if oct <= 2 {
+			p.h3Cnt[oct]++
+		} else if net == NetworkH2 {
+			p.h2Used[oct>>6] |= 1 << (oct & 63)
 		}
-		usedPair[pair] = true
-
-		if deviceNetwork(d) == NetworkH2 {
-			if h2Octets[octet] {
-				return nil, fmt.Errorf("duplicate h2 endpoint octet %d", octet)
-			}
-			h2Octets[octet] = true
-		}
-
-		if slices.Contains(masquePorts, d.Port) {
-			allPorts[d.Port]++
+		if pi := slices.Index(masquePorts, d.Port); pi >= 0 {
+			p.all[pi]++
 			if d.Generation == gen {
-				genPorts[d.Port]++
+				p.gen[pi]++
 			}
 		}
 	}
-	return &endpointPool{
-		h2Octets: h2Octets,
-		usedPair: usedPair,
-		allPorts: allPorts,
-		genPorts: genPorts,
-	}, nil
+	return p, nil
 }
-
-func parseWarpOctet(d Device) (int, error) {
-	host := strings.TrimPrefix(d.Server, "162.159.198.")
-	n, err := strconv.Atoi(host)
-	if err != nil || !strings.HasPrefix(d.Server, "162.159.198.") || n < 1 || n > 254 {
-		return 0, fmt.Errorf("device %s has bad server %q", d.Name, d.Server)
+func pickH2FromMask(used *[4]uint64) (int, error) {
+	free := [4]uint64{^used[0] &^ 7, ^used[1], ^used[2], ^used[3] &^ (uint64(1) << 63)}
+	n := bits.OnesCount64(free[0]) + bits.OnesCount64(free[1]) + bits.OnesCount64(free[2]) + bits.OnesCount64(free[3])
+	if n == 0 {
+		return 0, errors.New("no free H2 WARP endpoint address")
 	}
-	if deviceNetwork(d) == NetworkH3 && !slices.Contains(h3Octets, n) {
-		return 0, fmt.Errorf("h3 device %s has unsupported server %q", d.Name, d.Server)
-	}
-	return n, nil
-}
-
-// pickPort selects a supported MASQUE port, prioritizing ports unused in the
-// current generation and then ports unused across all stored generations.
-func (p *endpointPool) pickPort(allowed []int, deterministic bool) (int, error) {
-	bestGen := -1
-	bestAll := -1
-	var candidates []int
-	for _, port := range allowed {
-		gc := p.genPorts[port]
-		ac := p.allPorts[port]
-		if bestGen == -1 || gc < bestGen || (gc == bestGen && ac < bestAll) {
-			bestGen = gc
-			bestAll = ac
-			candidates = append(candidates[:0], port)
-		} else if gc == bestGen && ac == bestAll {
-			candidates = append(candidates, port)
-		}
-	}
-	if len(candidates) == 0 {
-		return 0, errors.New("no available MASQUE port")
-	}
-	var port int
-	if deterministic {
-		port = candidates[0]
-	} else {
-		idx, err := rand.Int(rand.Reader, big.NewInt(int64(len(candidates))))
-		if err != nil {
-			return 0, err
-		}
-		port = candidates[idx.Int64()]
-	}
-	p.genPorts[port]++
-	p.allPorts[port]++
-	return port, nil
-}
-
-// pickH3Endpoint assigns a unique (162.159.198.1/.2, port) pair for H3 devices.
-// Ports are balanced across the generation and across stored generations.
-func (p *endpointPool) pickH3Endpoint() (string, int, error) {
-	var bestOctet int
-	var allowedPorts []int
-	bestUsed := len(masquePorts) + 1
-	for _, octet := range h3Octets {
-		var free []int
-		for _, port := range masquePorts {
-			if !p.usedPair[endpointKey{octet: octet, port: port}] {
-				free = append(free, port)
+	k := rand.IntN(n)
+	for wi, w := range free {
+		if c := bits.OnesCount64(w); k < c {
+			for ; k > 0; k-- {
+				w &= w - 1
 			}
+			oct := wi*64 + bits.TrailingZeros64(w)
+			used[wi] |= 1 << (oct & 63)
+			return oct, nil
+		} else {
+			k -= c
 		}
-		usedCount := len(masquePorts) - len(free)
-		if len(free) > 0 && usedCount < bestUsed {
-			bestUsed = usedCount
-			bestOctet = octet
-			allowedPorts = free
-		}
-	}
-	if len(allowedPorts) == 0 {
-		return "", 0, errors.New("no free H3 WARP endpoint address:port")
-	}
-	port, err := p.pickPort(allowedPorts, true)
-	if err != nil {
-		return "", 0, err
-	}
-	p.usedPair[endpointKey{octet: bestOctet, port: port}] = true
-	return fmt.Sprintf("162.159.198.%d", bestOctet), port, nil
-}
-
-// pickH2Endpoint assigns a unique 162.159.198.3..254 IP and balanced port for H2.
-func (p *endpointPool) pickH2Endpoint() (string, int, error) {
-	octet, err := pickH2Octet(p.h2Octets)
-	if err != nil {
-		return "", 0, err
-	}
-	var free []int
-	for _, port := range masquePorts {
-		if !p.usedPair[endpointKey{octet: octet, port: port}] {
-			free = append(free, port)
-		}
-	}
-	port, err := p.pickPort(free, false)
-	if err != nil {
-		return "", 0, err
-	}
-	p.usedPair[endpointKey{octet: octet, port: port}] = true
-	return fmt.Sprintf("162.159.198.%d", octet), port, nil
-}
-
-func (p *endpointPool) pickEndpoint(network string) (string, int, error) {
-	switch network {
-	case NetworkH3:
-		return p.pickH3Endpoint()
-	case NetworkH2:
-		return p.pickH2Endpoint()
-	default:
-		return "", 0, fmt.Errorf("unsupported network %q", network)
-	}
-}
-
-func buildDevice(role, network, name string, gen int, id warp.Identity, server string, port int) (Device, error) {
-	if id.PrivateKey == "" || id.PublicKey == "" || id.IP == "" || id.IPv6 == "" {
-		return Device{}, fmt.Errorf("enrollment %s returned an empty field", name)
-	}
-	return Device{
-		Role:       role,
-		Network:    network,
-		Name:       name,
-		Generation: gen,
-		PrivateKey: id.PrivateKey,
-		PublicKey:  id.PublicKey,
-		IP:         id.IP,
-		IPv6:       id.IPv6,
-		Server:     server,
-		Port:       port,
-	}, nil
-}
-
-func pickH2Octet(used map[int]bool) (int, error) {
-	var buf [1]byte
-	for range 1024 {
-		if _, err := rand.Read(buf[:]); err != nil {
-			return 0, err
-		}
-		n := int(buf[0])
-		if n < 3 || n == 255 || used[n] {
-			continue
-		}
-		used[n] = true
-		return n, nil
 	}
 	return 0, errors.New("no free H2 WARP endpoint address")
 }
-
+func pickH2Octet(used map[int]bool) (int, error) {
+	for range 48 {
+		if o := 3 + rand.IntN(252); !used[o] {
+			if used != nil {
+				used[o] = true
+			}
+			return o, nil
+		}
+	}
+	var mask [4]uint64
+	for o, u := range used {
+		if u && o >= 3 && o <= 254 {
+			mask[o>>6] |= 1 << (o & 63)
+		}
+	}
+	oct, err := pickH2FromMask(&mask)
+	if err == nil && used != nil {
+		used[oct] = true
+	}
+	return oct, err
+}
+func (p *endpointPool) pickEndpoint(network string) (string, int, error) {
+	oct, err := 1, error(nil)
+	switch network {
+	case NetworkH3:
+		if min(p.h3Cnt[1], p.h3Cnt[2]) >= len(masquePorts) {
+			return "", 0, errors.New("no free H3 WARP endpoint")
+		} else if p.h3Cnt[2] < p.h3Cnt[1] {
+			oct = 2
+		}
+	case NetworkH2:
+		if oct, err = pickH2FromMask(&p.h2Used); err != nil {
+			return "", 0, err
+		}
+	default:
+		return "", 0, fmt.Errorf("unsupported network %q", network)
+	}
+	var cands [7]int
+	nc, best := 0, math.MaxInt
+	for i, port := range masquePorts {
+		if !p.used[[2]int{oct, port}] {
+			if score := p.gen[i]<<16 | p.all[i]; score < best {
+				best, cands[0], nc = score, i, 1
+			} else if score == best {
+				cands[nc], nc = i, nc+1
+			}
+		}
+	}
+	pi := cands[rand.IntN(nc)]
+	p.gen[pi], p.all[pi], p.used[[2]int{oct, masquePorts[pi]}] = p.gen[pi]+1, p.all[pi]+1, true
+	if oct <= 2 {
+		p.h3Cnt[oct]++
+	}
+	return "162.159.198." + strconv.Itoa(oct), masquePorts[pi], nil
+}
+func allocDevices(ep *endpointPool, used []Device, network string, gen int, roles []string, reg Registrar) ([]Device, error) {
+	if len(roles) == 0 {
+		return nil, nil
+	}
+	best, seen := map[string]int{}, make(map[string]bool, len(used)+len(roles))
+	for _, d := range used {
+		seen[d.Name] = true
+		if deviceNetwork(d) == network {
+			if n := deviceRoleIndex(d.Name, d.Role, network, gen); n != math.MaxInt {
+				best[d.Role] = max(best[d.Role], n)
+			}
+		}
+	}
+	res := make([]Device, 0, len(roles))
+	for _, role := range roles {
+		server, port, err := ep.pickEndpoint(network)
+		if err != nil {
+			return nil, err
+		}
+		var name string
+		for {
+			best[role]++
+			if name = "warp-" + role + "-" + network + genSuffix(gen) + "-" + strconv.Itoa(best[role]); !seen[name] {
+				seen[name] = true
+				break
+			}
+		}
+		res = append(res, Device{Role: role, Network: network, Generation: gen, Name: name, Server: server, Port: port})
+	}
+	if reg == nil {
+		return res, nil
+	}
+	for i := range res {
+		id, err := reg(res[i].Name)
+		if err == nil && (id.PrivateKey == "" || id.PublicKey == "" || id.IP == "" || id.IPv6 == "") {
+			err = errors.New("returned empty field")
+		}
+		if err != nil {
+			return res[:i], fmt.Errorf("enroll %s: %w", res[i].Name, err)
+		}
+		res[i].PrivateKey, res[i].PublicKey, res[i].IP, res[i].IPv6 = id.PrivateKey, id.PublicKey, id.IP, id.IPv6
+	}
+	return res, nil
+}
+func ReserveSlot(used []Device, network string, gen int, roles []string, avoid ...Device) ([]Device, error) {
+	var lastErr error
+	for start := 0; start <= len(avoid); start++ {
+		pref := slices.Clone(used)
+		for _, f := range avoid[start:] {
+			if f.Network == "" {
+				f.Network = network
+			}
+			if f.Server != "" && f.Port > 0 && !slices.ContainsFunc(pref, func(d Device) bool { return d.Server == f.Server && (network == NetworkH2 || d.Port == f.Port) }) {
+				pref = append(pref, f)
+			}
+		}
+		if ep, err := newEndpointPool(pref, gen); err != nil {
+			lastErr = err
+		} else if res, err := allocDevices(&ep, pref, network, gen, roles, nil); err != nil {
+			lastErr = err
+		} else {
+			return res, nil
+		}
+	}
+	return nil, lastErr
+}
 func deviceNetwork(d Device) string {
 	if d.Network == "" {
 		return NetworkH2
 	}
 	return d.Network
 }
-
-func activeGeneration(state fileState) int {
-	if state.ActiveGeneration == nil {
-		return 0
+func genSuffix(gen int) string {
+	if gen == 0 {
+		return ""
 	}
-	return *state.ActiveGeneration
+	return "-g" + strconv.Itoa(gen)
 }
-
-func maxGeneration(devices []Device) int {
-	max := 0
-	for _, d := range devices {
-		if d.Generation > max {
-			max = d.Generation
-		}
-	}
-	return max
-}
-
-// FrontGroupName returns the generation-scoped front load-balance group name
-// for the given protocol track ("h3" or "h2").
 func FrontGroupName(network string, gen int) string {
-	base := FrontH2PoolName
 	if network == NetworkH3 {
-		base = FrontH3PoolName
+		return FrontH3PoolName + genSuffix(gen)
 	}
-	if gen == 0 {
-		return base
-	}
-	return fmt.Sprintf("%s-g%d", base, gen)
+	return FrontH2PoolName + genSuffix(gen)
 }
-
-func rolePrefix(role, network string, gen int) string {
-	base := "warp-" + role + "-" + network
-	if gen == 0 {
-		return base + "-"
-	}
-	return fmt.Sprintf("%s-g%d-", base, gen)
-}
-
-func legacyRolePrefix(role string, gen int) string {
-	base := "warp-" + role
-	if gen == 0 {
-		return base + "-"
-	}
-	return fmt.Sprintf("%s-g%d-", base, gen)
-}
-
-func legacyFrontName(gen int) string {
-	if gen == 0 {
-		return FrontName
-	}
-	return fmt.Sprintf("warp-front-g%d", gen)
-}
-
-func countGenerationRoleNetwork(devices []Device, gen int, role, network string) int {
-	n := 0
-	for _, d := range devices {
-		if d.Generation == gen && d.Role == role && deviceNetwork(d) == network {
-			n++
-		}
-	}
-	return n
-}
-
-func nextRoleName(devices []Device, gen int, role, network string) string {
-	prefix := rolePrefix(role, network, gen)
-	legacyPrefix := ""
-	legacySingle := ""
-	if network == NetworkH2 {
-		legacyPrefix = legacyRolePrefix(role, gen)
-		if role == RoleFront {
-			legacySingle = legacyFrontName(gen)
-		}
-	}
-	max := 0
-	for _, d := range devices {
-		if d.Generation != gen || d.Role != role || deviceNetwork(d) != network {
-			continue
-		}
-		if legacySingle != "" && d.Name == legacySingle && max < 1 {
-			max = 1
-			continue
-		}
-		if n, ok := deviceIndex(d.Name, prefix); ok && n > max {
-			max = n
-			continue
-		}
-		if legacyPrefix != "" {
-			if n, ok := deviceIndex(d.Name, legacyPrefix); ok && n > max {
-				max = n
+func deviceRoleIndex(name, role, network string, gen int) int {
+	for _, p := range []string{"warp-" + role + "-" + network + genSuffix(gen) + "-", "warp-" + role + genSuffix(gen) + "-"} {
+		if s, ok := strings.CutPrefix(name, p); ok && (strings.Contains(p, "-"+network) || network == NetworkH2) {
+			if n, err := strconv.Atoi(s); err == nil {
+				return n
 			}
 		}
 	}
-	return prefix + strconv.Itoa(max+1)
-}
-
-func deviceIndex(name, prefix string) (int, bool) {
-	if !strings.HasPrefix(name, prefix) {
-		return 0, false
+	if network == NetworkH2 && role == RoleFront && name == FrontName+genSuffix(gen) {
+		return 1
 	}
-	n, err := strconv.Atoi(strings.TrimPrefix(name, prefix))
-	if err != nil {
-		return 0, false
-	}
-	return n, true
+	return math.MaxInt
 }
-
-func sortTrackDevices(devs []Device, role, network string, gen int) {
-	prefix := rolePrefix(role, network, gen)
-	legacyPrefix := ""
-	if network == NetworkH2 {
-		legacyPrefix = legacyRolePrefix(role, gen)
-	}
-	indexOf := func(name string) (int, bool) {
-		if n, ok := deviceIndex(name, prefix); ok {
-			return n, true
-		}
-		if legacyPrefix != "" {
-			return deviceIndex(name, legacyPrefix)
-		}
-		return 0, false
-	}
-	sort.Slice(devs, func(i, j int) bool {
-		ni, oki := indexOf(devs[i].Name)
-		nj, okj := indexOf(devs[j].Name)
-		if oki && okj && ni != nj {
-			return ni < nj
-		}
-		return devs[i].Name < devs[j].Name
-	})
-}
-
-// Fronts returns all front devices across both tracks (H3 first, then H2).
-func (p Plan) Fronts() []Device {
-	out := make([]Device, 0, len(p.FrontsH3)+len(p.FrontsH2))
-	out = append(out, p.FrontsH3...)
-	out = append(out, p.FrontsH2...)
-	return out
-}
-
-// Exits returns all exit devices across both tracks (H3 first, then H2).
-func (p Plan) Exits() []Device {
-	out := make([]Device, 0, len(p.ExitsH3)+len(p.ExitsH2))
-	out = append(out, p.ExitsH3...)
-	out = append(out, p.ExitsH2...)
-	return out
-}
-
-// SplitPlan groups a single generation's devices by protocol track and role and
-// verifies every enabled track has at least one front and one exit.
-func SplitPlan(devices []Device) (Plan, error) {
+func NewLayout(devices []Device) (Layout, error) {
 	if len(devices) < 2 {
-		return Plan{}, fmt.Errorf("yaml wants at least one front and one exit")
+		return Layout{}, errors.New("yaml wants at least one front and one exit")
 	}
-	plan := Plan{Gen: devices[0].Generation}
+	gen := devices[0].Generation
 	for _, d := range devices {
-		if d.Generation != plan.Gen {
-			return Plan{}, fmt.Errorf("device %s generation %d does not match %d", d.Name, d.Generation, plan.Gen)
-		}
-		net := deviceNetwork(d)
-		if net != NetworkH3 && net != NetworkH2 {
-			return Plan{}, fmt.Errorf("device %s has unknown network %q", d.Name, d.Network)
-		}
-		switch d.Role {
-		case RoleFront:
-			if net == NetworkH3 {
-				plan.FrontsH3 = append(plan.FrontsH3, d)
-			} else {
-				plan.FrontsH2 = append(plan.FrontsH2, d)
-			}
-		case RoleExit:
-			if net == NetworkH3 {
-				plan.ExitsH3 = append(plan.ExitsH3, d)
-			} else {
-				plan.ExitsH2 = append(plan.ExitsH2, d)
-			}
-		default:
-			return Plan{}, fmt.Errorf("device %s has unknown role %q", d.Name, d.Role)
+		if d.Generation != gen || (d.Role != RoleFront && d.Role != RoleExit) {
+			return Layout{}, fmt.Errorf("invalid device %s", d.Name)
 		}
 	}
-	if (len(plan.FrontsH3) == 0) != (len(plan.ExitsH3) == 0) {
-		return Plan{}, fmt.Errorf("generation %d h3 track has %d fronts and %d exits", plan.Gen, len(plan.FrontsH3), len(plan.ExitsH3))
-	}
-	if (len(plan.FrontsH2) == 0) != (len(plan.ExitsH2) == 0) {
-		return Plan{}, fmt.Errorf("generation %d h2 track has %d fronts and %d exits", plan.Gen, len(plan.FrontsH2), len(plan.ExitsH2))
-	}
-	if len(plan.ExitsH3)+len(plan.ExitsH2) == 0 {
-		return Plan{}, fmt.Errorf("generation %d has no exit", plan.Gen)
-	}
-	return plan, nil
+	l := layoutFromDevices(devices, gen)
+	return l, validateLayout(l)
 }
-
-func selectGeneration(devices []Device, gen int, spec Spec) ([]Device, error) {
-	var frontsH3, exitsH3, frontsH2, exitsH2 []Device
-	for _, d := range devices {
-		if d.Generation != gen {
-			continue
+func validYAMLIdent(s string) bool {
+	return s != "" && s[0] != '-' && s[0] != '?' && !badControl(s) && s != PoolName && s != UpstreamProxyName && s != "DIRECT" && s != "REJECT" && s != "COMPATIBLE" &&
+		!strings.ContainsFunc(s, func(r rune) bool { return r == ' ' || strings.ContainsRune(":#[]{},&*!|>'\"%@`\\", r) })
+}
+func validateLayout(l Layout) error {
+	if len(l.Devices) == 0 || len(l.Exits) == 0 || len(l.Targets) == 0 {
+		return errors.New("layout has no active devices or exits")
+	}
+	byName := make(map[string]Device, len(l.Devices))
+	for _, d := range l.Devices {
+		if net := deviceNetwork(d); !validYAMLIdent(d.Name) || (net != NetworkH2 && net != NetworkH3) || (d.Role != RoleFront && d.Role != RoleExit) || byName[d.Name].Name != "" {
+			return fmt.Errorf("invalid or duplicate device %q", d.Name)
 		}
-		net := deviceNetwork(d)
-		switch d.Role {
-		case RoleFront:
-			if net == NetworkH3 {
-				frontsH3 = append(frontsH3, d)
-			} else {
-				frontsH2 = append(frontsH2, d)
+		byName[d.Name] = d
+	}
+	groupNets := make(map[string]string, len(l.FrontPools))
+	for g, members := range l.FrontPools {
+		wantNet := ""
+		if !validYAMLIdent(g) || len(members) == 0 {
+			return fmt.Errorf("invalid front pool %q", g)
+		}
+		if strings.HasPrefix(g, FrontH3PoolName) {
+			wantNet = NetworkH3
+		} else if strings.HasPrefix(g, FrontH2PoolName) {
+			wantNet = NetworkH2
+		}
+		for i, name := range members {
+			d, ok := byName[name]
+			if !ok || d.Role != RoleFront || (wantNet != "" && deviceNetwork(d) != wantNet) || slices.Contains(members[:i], name) {
+				return fmt.Errorf("front pool %s invalid member %s", g, name)
 			}
-		case RoleExit:
-			if net == NetworkH3 {
-				exitsH3 = append(exitsH3, d)
-			} else {
-				exitsH2 = append(exitsH2, d)
+			wantNet = deviceNetwork(d)
+		}
+		groupNets[g] = wantNet
+	}
+	for net, g := range l.Targets {
+		if groupNets[g] != net || len(l.TrackExits(net)) == 0 {
+			return fmt.Errorf("target %s points to invalid group %s", net, g)
+		}
+	}
+	for exit, g := range l.Exits {
+		d, ok := byName[exit]
+		if net := deviceNetwork(d); !ok || d.Role != RoleExit || len(l.FrontPools[g]) == 0 || net != groupNets[g] || groupNets[l.Targets[net]] != net {
+			return fmt.Errorf("invalid exit %s via %s", exit, g)
+		}
+	}
+	return nil
+}
+func (l Layout) Clone() Layout {
+	fp := make(map[string][]string, len(l.FrontPools))
+	for g, fronts := range l.FrontPools {
+		fp[g] = slices.Clone(fronts)
+	}
+	t, e := maps.Clone(l.Targets), maps.Clone(l.Exits)
+	if t == nil {
+		t = map[string]string{}
+	}
+	if e == nil {
+		e = map[string]string{}
+	}
+	return Layout{Devices: slices.Clone(l.Devices), Targets: t, FrontPools: fp, Exits: e}
+}
+func (l Layout) GroupNames() []string { return slices.Sorted(maps.Keys(l.FrontPools)) }
+func (l Layout) ExitNames() []string  { return l.TrackExits("") }
+func (l Layout) TrackExits(network string) []string {
+	var names []string
+	for _, d := range l.Devices {
+		if _, ok := l.Exits[d.Name]; ok && (network == "" || deviceNetwork(d) == network) {
+			names = append(names, d.Name)
+		}
+	}
+	return names
+}
+func (l *Layout) Compact() {
+	groups, devs := make(map[string]bool, len(l.Targets)+len(l.Exits)), make(map[string]bool, len(l.Devices))
+	for _, g := range l.Targets {
+		groups[g] = true
+	}
+	for _, g := range l.Exits {
+		groups[g] = true
+	}
+	for g, names := range l.FrontPools {
+		if !groups[g] {
+			delete(l.FrontPools, g)
+		} else {
+			for _, n := range names {
+				devs[n] = true
 			}
-		default:
-			return nil, fmt.Errorf("device %s has unknown role %q", d.Name, d.Role)
 		}
 	}
-	sortTrackDevices(frontsH3, RoleFront, NetworkH3, gen)
-	sortTrackDevices(exitsH3, RoleExit, NetworkH3, gen)
-	sortTrackDevices(frontsH2, RoleFront, NetworkH2, gen)
-	sortTrackDevices(exitsH2, RoleExit, NetworkH2, gen)
-
-	if len(frontsH3) < spec.FrontsH3 {
-		return nil, fmt.Errorf("generation %d has %d h3 fronts, want %d", gen, len(frontsH3), spec.FrontsH3)
-	}
-	if len(exitsH3) < spec.ExitsH3 {
-		return nil, fmt.Errorf("generation %d has %d h3 exits, want %d", gen, len(exitsH3), spec.ExitsH3)
-	}
-	if len(frontsH2) < spec.FrontsH2 {
-		return nil, fmt.Errorf("generation %d has %d h2 fronts, want %d", gen, len(frontsH2), spec.FrontsH2)
-	}
-	if len(exitsH2) < spec.ExitsH2 {
-		return nil, fmt.Errorf("generation %d has %d h2 exits, want %d", gen, len(exitsH2), spec.ExitsH2)
-	}
-
-	selected := make([]Device, 0, spec.FrontsH3+spec.ExitsH3+spec.FrontsH2+spec.ExitsH2)
-	selected = append(selected, frontsH3[:spec.FrontsH3]...)
-	selected = append(selected, frontsH2[:spec.FrontsH2]...)
-	selected = append(selected, exitsH3[:spec.ExitsH3]...)
-	selected = append(selected, exitsH2[:spec.ExitsH2]...)
-	return selected, nil
+	l.Devices = slices.DeleteFunc(l.Devices, func(d Device) bool { return l.Exits[d.Name] == "" && !devs[d.Name] })
 }
-
-func statePath(dir string) string {
-	return filepath.Join(dir, "devices.json")
-}
-
-func load(dir string) (fileState, error) {
-	raw, err := os.ReadFile(statePath(dir))
-	if errors.Is(err, os.ErrNotExist) {
-		return fileState{}, nil
+func (l Layout) NextGeneration() int {
+	last := 0
+	for _, d := range l.Devices {
+		last = max(last, d.Generation)
 	}
-	if err != nil {
-		return fileState{}, err
-	}
-	var state fileState
-	if err := json.Unmarshal(raw, &state); err != nil {
-		return fileState{}, fmt.Errorf("devices.json: %w", err)
-	}
-	for i := range state.Devices {
-		if state.Devices[i].Network == "" {
-			state.Devices[i].Network = NetworkH2
+	for g := range l.FrontPools {
+		if _, v, ok := strings.Cut(g, "-g"); ok {
+			val, _ := strconv.Atoi(v)
+			last = max(last, val)
 		}
 	}
-	return state, nil
+	return last + 1
 }
-
-func save(dir string, state fileState) error {
-	raw, err := json.MarshalIndent(state, "", "  ")
+func SaveLayout(dir string, l Layout, draining []Device) error {
+	return save(dir, fileState{Devices: append(slices.Clone(l.Devices), draining...), Layout: &l})
+}
+func save(dir string, st fileState) error {
+	raw, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
 		return err
 	}
-	raw = append(raw, '\n')
-	return WriteConfig(statePath(dir), raw)
+	return WriteConfig(filepath.Join(dir, "devices.json"), append(raw, '\n'))
 }
-
-// WriteConfig replaces the previous complete file with an atomic rename.
 func WriteConfig(path string, raw []byte) error {
 	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*")
 	if err != nil {
 		return err
 	}
-	defer os.Remove(tmp.Name())
-	_, writeErr := tmp.Write(raw)
-	if writeErr == nil {
-		writeErr = tmp.Sync()
+	if _, err = tmp.Write(raw); err == nil {
+		err = tmp.Close()
+	} else {
+		_ = tmp.Close()
 	}
-	closeErr := tmp.Close()
-	if err := errors.Join(writeErr, closeErr); err != nil {
+	if err != nil {
+		_ = os.Remove(tmp.Name())
 		return err
 	}
 	return os.Rename(tmp.Name(), path)
-}
-
-// ValidateAddr parses ip:port for sanity in tests/logging.
-func ValidateAddr(server string, port int) error {
-	addr, err := netip.ParseAddr(server)
-	if err != nil || port <= 0 || port > 65535 || !addr.IsValid() {
-		return fmt.Errorf("invalid endpoint %s:%d", server, port)
-	}
-	return nil
 }

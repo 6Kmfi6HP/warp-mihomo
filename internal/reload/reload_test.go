@@ -44,12 +44,13 @@ func TestPublishMergesProvidersAndPreservesOldPoolOnFailure(t *testing.T) {
 	other := &testProvider{}
 	oldExit := &stubProxy{name: "old", alive: true}
 	nextExit := &stubProxy{name: "next", alive: true}
-	initial, initialProvider, err := makeGroup(pool.PoolName, []string{"old"}, map[string]C.Proxy{"COMPATIBLE": compatible, "old": oldExit})
+	proxies := map[string]C.Proxy{"COMPATIBLE": compatible, "old": oldExit}
+	initial, initialProvider, err := parseGroup(groupMap(pool.PoolName, []string{"old"}, proxies), proxies)
 	if err != nil {
 		t.Fatal(err)
 	}
 	old.ProxyProvider = initialProvider
-	route := &switchPool{view: &routeView{group: initial, exits: []string{"old"}}}
+	route := newSwitchPool(initial, []string{"old"})
 	r := &Runtime{
 		proxies:   map[string]C.Proxy{"COMPATIBLE": compatible, "old": oldExit, pool.PoolName: route},
 		providers: map[string]P.ProxyProvider{pool.PoolName: old, "h2": oldH2, "h3": oldH3, "other": other},
@@ -86,8 +87,8 @@ func TestPublishMergesProvidersAndPreservesOldPoolOnFailure(t *testing.T) {
 	}
 	t.Cleanup(func() { closeProvider(r.providers[pool.PoolName]) })
 	want := []string{"next"}
-	if !old.closed || !slices.Equal(route.view.exits, want) {
-		t.Fatalf("publish did not replace route before closing old provider: %v", route.view.exits)
+	if !old.closed || !slices.Equal(route.view.Load().exits, want) {
+		t.Fatalf("publish did not replace route before closing old provider: %v", route.view.Load().exits)
 	}
 	for name, pd := range map[string]P.ProxyProvider{"h2": oldH2, "h3": oldH3, "other": other} {
 		if tunnel.Providers()[name] != pd {
@@ -113,7 +114,7 @@ func TestStagingIsolatesDialerAndKeepsRoutingMark(t *testing.T) {
 		return l
 	}
 	first := makeLayout(0, "old-front", "old-exit")
-	raw, err := first.YAML(false, pool.DirectRules{}, 0)
+	raw, err := first.RenderYAML(pool.RenderOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,7 +135,7 @@ func TestStagingIsolatesDialerAndKeepsRoutingMark(t *testing.T) {
 	dialer.DefaultRoutingMark.Store(0x2023)
 	t.Cleanup(func() { dialer.DefaultRoutingMark.Store(oldMark) })
 	next := makeLayout(1, "new-front", "new-exit")
-	raw, err = next.YAML(false, pool.DirectRules{}, 0)
+	raw, err = next.RenderYAML(pool.RenderOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -280,13 +281,10 @@ func TestProbeRequiresExpectedStatus(t *testing.T) {
 
 func TestReapWaitsForDialsAndConnections(t *testing.T) {
 	oldExit := &trackedProxy{Proxy: &stubProxy{name: "old", alive: true}}
-	old := &routeView{exits: []string{"old"}}
-	route := &switchPool{view: old}
+	route := newSwitchPool(nil, []string{"old"})
 	r := &Runtime{proxies: map[string]C.Proxy{"old": oldExit}, route: route}
-	_, done := route.borrow()
-	route.mu.Lock()
-	route.replaceLocked(&routeView{})
-	route.mu.Unlock()
+	v := route.acquire()
+	route.replace(nil, nil)
 	if got := r.Reap([]string{"old"}, false); len(got) != 0 {
 		t.Fatal("reaped a borrowed route")
 	}
@@ -294,12 +292,12 @@ func TestReapWaitsForDialsAndConnections(t *testing.T) {
 	if finishDial == nil {
 		t.Fatal("exit was sealed while dialing")
 	}
-	done()
+	v.release()
 	if got := r.Reap([]string{"old"}, false); len(got) != 0 {
 		t.Fatal("reaped an exit with a live lease")
 	}
 	finishDial()
-	oldExit.release()
+	oldExit.releaseConn(nil)
 	if got := r.Reap([]string{"old"}, false); !slices.Equal(got, []string{"old"}) {
 		t.Fatalf("did not reap idle exit: %v", got)
 	}
@@ -311,7 +309,7 @@ func TestReapWaitsForDialsAndConnections(t *testing.T) {
 
 func TestForcedReapCancelsPendingDialAndRejectsLateConnection(t *testing.T) {
 	proxy := &trackedProxy{Proxy: &stubProxy{name: "old"}, exit: true}
-	route := &switchPool{view: &routeView{exits: []string{"old"}}}
+	route := newSwitchPool(nil, []string{"old"})
 	runtime := &Runtime{proxies: map[string]C.Proxy{"old": proxy}, route: route}
 	t.Cleanup(func() { tunnel.UpdateProxies(nil, nil) })
 	ctx, done := proxy.begin(context.Background())
@@ -322,9 +320,7 @@ func TestForcedReapCancelsPendingDialAndRejectsLateConnection(t *testing.T) {
 	if got := runtime.Reap([]string{"old"}, true); len(got) != 0 || ctx.Err() != nil {
 		t.Fatal("forced reap touched an active exit")
 	}
-	route.mu.Lock()
-	route.replaceLocked(&routeView{})
-	route.mu.Unlock()
+	route.replace(nil, nil)
 	if got := runtime.Reap([]string{"old"}, true); len(got) != 0 {
 		t.Fatal("removed exit before its pending dial completed")
 	}
@@ -336,7 +332,7 @@ func TestForcedReapCancelsPendingDialAndRejectsLateConnection(t *testing.T) {
 	if proxy.track(nil) {
 		t.Fatal("sealed exit accepted a late connection")
 	}
-	proxy.release()
+	proxy.releaseConn(nil)
 	if got := runtime.Reap([]string{"old"}, true); !slices.Equal(got, []string{"old"}) {
 		t.Fatalf("reap after pending dial canceled: %v", got)
 	}

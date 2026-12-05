@@ -1,6 +1,4 @@
 // Package health checks that traffic from this process leaves through WARP.
-// Docker runs it as a separate process in the mihomo network namespace, so
-// its sockets are not marked and enter the TUN.
 package health
 
 import (
@@ -11,12 +9,8 @@ import (
 	"time"
 )
 
-const traceURL = "https://1.1.1.1/cdn-cgi/trace"
-
-// Check returns nil when the trace says warp=on.
 func Check() (string, error) {
-	client := &http.Client{Timeout: 15 * time.Second}
-	res, err := client.Get(traceURL)
+	res, err := (&http.Client{Timeout: 15 * time.Second}).Get("https://1.1.1.1/cdn-cgi/trace")
 	if err != nil {
 		return "", err
 	}
@@ -28,13 +22,9 @@ func Check() (string, error) {
 	if res.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("trace %s", res.Status)
 	}
-	ip, warp := "", ""
-	for _, line := range strings.Split(string(body), "\n") {
-		k, v, ok := strings.Cut(line, "=")
-		if !ok {
-			continue
-		}
-		switch k {
+	var ip, warp string
+	for line := range strings.SplitSeq(string(body), "\n") {
+		switch k, v, _ := strings.Cut(line, "="); k {
 		case "ip":
 			ip = v
 		case "warp":
@@ -44,5 +34,5 @@ func Check() (string, error) {
 	if warp != "on" {
 		return "", fmt.Errorf("warp=%s ip=%s", warp, ip)
 	}
-	return fmt.Sprintf("warp=on ip=%s", ip), nil
+	return "warp=on ip=" + ip, nil
 }

@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -20,6 +21,7 @@ import (
 	"time"
 
 	"github.com/metacubex/mihomo/component/dialer"
+	"github.com/metacubex/mihomo/component/resolver"
 	"github.com/metacubex/mihomo/config"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/tunnel"
@@ -29,6 +31,9 @@ import (
 	"warp-mihomo/internal/warp"
 )
 
+func init() {
+	_ = resolver.DefaultHosts.Insert("www.gstatic.com", resolver.HostValue{IPs: []netip.Addr{netip.MustParseAddr("127.0.0.1")}})
+}
 func identityForTest(t *testing.T) warp.Identity {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -73,22 +78,27 @@ func rotationWithOptionsForTest(t *testing.T, spec pool.Spec, opts pool.RenderOp
 			raw = []byte(strings.Replace(string(raw), entry+"masque\n", entry+"direct\n", 1))
 		}
 	}
+	oldInterface := dialer.DefaultInterface.Load()
+	dialer.DefaultInterface.Store("warp-test-missing")
 	cfg, err := config.Parse(raw)
 	if err != nil {
+		dialer.DefaultInterface.Store(oldInterface)
 		t.Fatal(err)
 	}
 	runtime, err := reload.Configure(cfg, raw, layout)
 	if err != nil {
+		dialer.DefaultInterface.Store(oldInterface)
 		t.Fatal(err)
 	}
-	oldInterface := dialer.DefaultInterface.Load()
-	dialer.DefaultInterface.Store("warp-test-missing")
 	tunnel.UpdateProxies(cfg.Proxies, cfg.Providers)
 	t.Cleanup(func() {
 		for _, provider := range tunnel.Providers() {
 			if closer, ok := provider.(interface{ Close() error }); ok {
 				_ = closer.Close()
 			}
+		}
+		for _, proxy := range tunnel.Proxies() {
+			_ = proxy.Close()
 		}
 		tunnel.UpdateProxies(nil, nil)
 		dialer.DefaultInterface.Store(oldInterface)
