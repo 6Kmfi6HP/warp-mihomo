@@ -64,13 +64,14 @@ func usage() {
 }
 
 type runOptions struct {
-	data     string
-	frontsH3 int
-	exitsH3  int
-	frontsH2 int
-	exitsH2  int
+	data      string
+	frontsH3  int
+	exitsH3   int
+	frontsH2  int
+	exitsH2   int
 	tun       bool
 	mixedPort int
+	upstream  pool.UpstreamProxy
 }
 
 func (o runOptions) spec() pool.Spec {
@@ -111,13 +112,16 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
-	raw, err := layout.YAML(opts.tun, direct, opts.mixedPort)
+	raw, err := layout.RenderYAML(pool.RenderOptions{TUN: opts.tun, Direct: direct, MixedPort: opts.mixedPort, Upstream: opts.upstream})
 	if err != nil {
 		return err
 	}
 	path := filepath.Join(opts.data, "mihomo.yaml")
 	C.SetHomeDir(opts.data)
 	fmt.Fprintf(os.Stderr, "mihomo %s devices %d (h3: %d fronts/%d exits, h2: %d fronts/%d exits) tun %t mixed-port %d\n", C.Version, len(layout.Devices), opts.frontsH3, opts.exitsH3, opts.frontsH2, opts.exitsH2, opts.tun, opts.mixedPort)
+	if opts.upstream.Enabled() {
+		fmt.Fprintf(os.Stderr, "upstream %s (front=h2)\n", opts.upstream.Redacted())
+	}
 	if len(direct.Domains) > 0 || len(direct.CIDRs) > 0 || len(direct.Rules) > 0 {
 		fmt.Fprintf(os.Stderr, "direct bypass: %d domains, %d cidrs, %d rules\n", len(direct.Domains), len(direct.CIDRs), len(direct.Rules))
 	}
@@ -153,7 +157,8 @@ func run(args []string) error {
 		}
 		r := &rotation{
 			layout: layout, inventory: layout.Clone(), nextID: layout.NextGeneration(),
-			data: opts.data, tun: opts.tun, mixedPort: opts.mixedPort, direct: direct, canary: canary, runtime: runtime,
+			data: opts.data, tun: opts.tun, mixedPort: opts.mixedPort, direct: direct, upstream: opts.upstream,
+			canary: canary, runtime: runtime,
 			register: func(ctx context.Context, name string) (warp.Identity, error) {
 				return registerOnce(ctx, client, fallbackRegURL, name)
 			},
@@ -275,6 +280,14 @@ func flags(name string, args []string) (runOptions, error) {
 	tun := fs.Bool("tun", getenvBool("WARP_TUN", true), "enable TUN")
 	mixedPort := fs.Int("mixed-port", 0, "HTTP and SOCKS5 listen port (0 disables; default 1080 from WARP_MIXED_PORT)")
 	fallback := fs.String("fallback-reg-url", getenv("WARP_FALLBACK_REG_URL", warp.DefaultFallbackRegURL), "browser-style registration endpoint used when Cloudflare answers 429 (\"off\" disables)")
+	var upstreamURL string
+	if name == "run" {
+		upstreamURL = os.Getenv("WARP_UPSTREAM_SOCKS5")
+		fs.Func("upstream-socks5", "upstream SOCKS5 `URL` (defaults to WARP_UPSTREAM_SOCKS5; off disables)", func(value string) error {
+			upstreamURL = value
+			return nil
+		})
+	}
 	if err := fs.Parse(args); err != nil {
 		return runOptions{}, err
 	}
@@ -288,6 +301,13 @@ func flags(name string, args []string) (runOptions, error) {
 	} else if port < 0 || port > 65535 {
 		return runOptions{}, fmt.Errorf("mixed port %d out of range", port)
 	}
+	upstream, err := pool.ParseUpstreamSOCKS5(upstreamURL)
+	if err != nil {
+		return runOptions{}, err
+	}
+	if err := upstream.ValidateNotLoopback(port); err != nil {
+		return runOptions{}, err
+	}
 	fallbackRegURL = normalizeFallback(*fallback)
 	return runOptions{
 		data:      *data,
@@ -297,6 +317,7 @@ func flags(name string, args []string) (runOptions, error) {
 		exitsH2:   *exitsH2,
 		tun:       *tun,
 		mixedPort: port,
+		upstream:  upstream,
 	}, nil
 }
 

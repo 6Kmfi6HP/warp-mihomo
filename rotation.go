@@ -38,6 +38,7 @@ type rotation struct {
 	tun       bool
 	mixedPort int
 	direct    pool.DirectRules
+	upstream  pool.UpstreamProxy
 	canary    time.Duration
 	runtime   *reload.Runtime
 	register  func(context.Context, string) (warp.Identity, error)
@@ -302,7 +303,7 @@ func (r *rotation) advance(ctx context.Context, track *trackRotation) error {
 		}
 	}
 	next.Compact()
-	raw, err := next.YAML(r.tun, r.direct, r.mixedPort)
+	raw, err := next.RenderYAML(pool.RenderOptions{TUN: r.tun, Direct: r.direct, MixedPort: r.mixedPort, Upstream: r.upstream})
 	if err != nil {
 		return err
 	}
@@ -388,7 +389,7 @@ func (r *rotation) persist() {
 		fmt.Fprintf(os.Stderr, "rotate: write live devices.json: %v\n", err)
 		return
 	}
-	raw, err := layout.YAML(r.tun, r.direct, r.mixedPort)
+	raw, err := layout.RenderYAML(pool.RenderOptions{TUN: r.tun, Direct: r.direct, MixedPort: r.mixedPort, Upstream: r.upstream})
 	if err == nil {
 		err = pool.WriteConfig(filepath.Join(r.data, "mihomo.yaml"), raw)
 	}

@@ -51,6 +51,11 @@ func identityForTest(t *testing.T) warp.Identity {
 
 func rotationForTest(t *testing.T, spec pool.Spec, localExits ...bool) (*rotation, warp.Identity) {
 	t.Helper()
+	return rotationWithOptionsForTest(t, spec, pool.RenderOptions{}, len(localExits) > 0 && localExits[0])
+}
+
+func rotationWithOptionsForTest(t *testing.T, spec pool.Spec, opts pool.RenderOptions, localExits bool) (*rotation, warp.Identity) {
+	t.Helper()
 	dir := t.TempDir()
 	C.SetHomeDir(dir)
 	id := identityForTest(t)
@@ -58,11 +63,11 @@ func rotationForTest(t *testing.T, spec pool.Spec, localExits ...bool) (*rotatio
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw, err := layout.YAML(false, pool.DirectRules{}, 0)
+	raw, err := layout.RenderYAML(opts)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(localExits) > 0 && localExits[0] {
+	if localExits {
 		for _, exit := range layout.ExitNames() {
 			entry := "  - name: " + exit + "\n    type: "
 			raw = []byte(strings.Replace(string(raw), entry+"masque\n", entry+"direct\n", 1))
@@ -90,9 +95,46 @@ func rotationForTest(t *testing.T, spec pool.Spec, localExits ...bool) (*rotatio
 	})
 	return &rotation{
 		data: dir, layout: layout, inventory: layout.Clone(), runtime: runtime, nextID: layout.NextGeneration(),
+		tun: opts.TUN, direct: opts.Direct, mixedPort: opts.MixedPort, upstream: opts.Upstream,
 		register: func(context.Context, string) (warp.Identity, error) { return id, nil },
 		probe:    func(context.Context, C.Proxy) error { return nil },
 	}, id
+}
+
+func TestUpstreamSOCKS5Flags(t *testing.T) {
+	t.Setenv("WARP_MIXED_PORT", "1080")
+	t.Setenv("WARP_UPSTREAM_SOCKS5", "")
+	if opts, err := flags("run", nil); err != nil || opts.upstream.Enabled() {
+		t.Fatalf("default upstream should be disabled: %v", err)
+	}
+	t.Setenv("WARP_UPSTREAM_SOCKS5", "socks5h://env.example:1080")
+	for _, tc := range []struct {
+		args []string
+		host string
+	}{
+		{nil, "env.example"},
+		{[]string{"-upstream-socks5=socks5://flag.example:1081"}, "flag.example"},
+		{[]string{"-upstream-socks5=off"}, ""},
+		{[]string{"-upstream-socks5="}, ""},
+	} {
+		opts, err := flags("run", tc.args)
+		if err != nil || opts.upstream.Server != tc.host {
+			t.Errorf("%v: server = %q, want %q, error = %v", tc.args, opts.upstream.Server, tc.host, err)
+		}
+	}
+	t.Setenv("WARP_UPSTREAM_SOCKS5", "socks5://secret-user:secret-password@localhost:1080")
+	if _, err := flags("run", nil); err == nil || !strings.Contains(err.Error(), "mixed-port") || strings.Contains(err.Error(), "secret") {
+		t.Errorf("expected a redacted loopback error, got %v", err)
+	}
+	if opts, err := flags("run", []string{"-mixed-port=0"}); err != nil || !opts.upstream.Enabled() {
+		t.Errorf("disabled mixed listener should allow a loopback upstream: %v", err)
+	}
+	if opts, err := flags("enroll", nil); err != nil || opts.upstream.Enabled() {
+		t.Errorf("enroll should ignore upstream env: %v", err)
+	}
+	if _, err := flags("enroll", []string{"-upstream-socks5=off"}); err == nil {
+		t.Error("enroll accepted the run-only flag")
+	}
 }
 
 func TestMixedPortFlags(t *testing.T) {
@@ -159,6 +201,42 @@ func TestPersistKeepsMixedPort(t *testing.T) {
 		if !strings.Contains(string(raw), line) {
 			t.Fatalf("persisted config missing %q:\n%s", line, raw)
 		}
+	}
+}
+
+func TestRotationKeepsUpstream(t *testing.T) {
+	opts := pool.RenderOptions{Upstream: pool.UpstreamProxy{Server: "127.0.0.1", Port: 1}}
+	r, _ := rotationWithOptionsForTest(t, pool.Spec{FrontsH3: 1, ExitsH3: 2}, opts, false)
+	track := &trackRotation{network: pool.NetworkH3}
+	upstream := tunnel.Proxies()[pool.UpstreamProxyName]
+	if upstream == nil {
+		t.Fatal("initial upstream is missing")
+	}
+	r.probe = func(_ context.Context, proxy C.Proxy) error {
+		if strings.HasPrefix(proxy.Name(), "warp-front-") && proxy.ProxyInfo().DialerProxy != pool.UpstreamProxyName {
+			return errors.New("staged front lost the upstream dialer")
+		}
+		return nil
+	}
+	for range 2 {
+		if err := r.advance(context.Background(), track); err != nil {
+			t.Fatal(err)
+		}
+		r.reap(time.Now(), defaultDrainTimeout)
+		if tunnel.Proxies()[pool.UpstreamProxyName] != upstream {
+			t.Fatal("rotation replaced the upstream")
+		}
+	}
+	if len(track.queue) != 0 {
+		t.Fatal("H3 track did not finish its rotation")
+	}
+	raw, err := os.ReadFile(filepath.Join(r.data, "mihomo.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := r.layout.RenderYAML(opts)
+	if err != nil || string(raw) != string(want) {
+		t.Fatalf("persisted YAML differs from the active layout with upstream: %v", err)
 	}
 }
 

@@ -357,6 +357,78 @@ func TestYAMLParsesAsMihomo(t *testing.T) {
 	}
 }
 
+func TestRenderYAMLWithUpstream(t *testing.T) {
+	layout, err := NewLayout([]Device{
+		mustDevice(t, RoleFront, NetworkH3, "front-h3", "162.159.198.1", 4443),
+		mustDevice(t, RoleFront, NetworkH2, "front-h2", "162.159.198.10", 443),
+		mustDevice(t, RoleExit, NetworkH3, "exit-h3", "162.159.198.2", 8443),
+		mustDevice(t, RoleExit, NetworkH2, "exit-h2", "162.159.198.20", 443),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	C.SetHomeDir(t.TempDir())
+	opts := RenderOptions{TUN: true, MixedPort: 1080}
+	legacy, err := layout.YAML(opts.TUN, opts.Direct, opts.MixedPort)
+	if err != nil {
+		t.Fatal(err)
+	}
+	disabled, err := layout.RenderYAML(opts)
+	if err != nil || string(disabled) != string(legacy) {
+		t.Fatalf("disabled config differs from legacy: %v", err)
+	}
+	opts.Upstream = UpstreamProxy{Server: "proxy.example", Port: 1081, Username: "user: #", Password: "a\"b\\c"}
+	enabled, err := layout.RenderYAML(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := func(raw []byte, timeout int) *config.RawConfig {
+		t.Helper()
+		cfg, err := config.UnmarshalRawConfig(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, group := range cfg.ProxyGroup {
+			if group["timeout"] != timeout {
+				t.Errorf("%s timeout = %v, want %d", group["name"], group["timeout"], timeout)
+			}
+		}
+		return cfg
+	}
+	prev, next := read(disabled, 5000), read(enabled, 10000)
+	if len(next.Proxy) != len(prev.Proxy)+1 || len(prev.Proxy) != len(layout.Devices) {
+		t.Fatal("unexpected number of proxies")
+	}
+	for key, want := range map[string]any{
+		"name": UpstreamProxyName, "type": "socks5", "udp": false, "server": opts.Upstream.Server,
+		"port": opts.Upstream.Port, "username": opts.Upstream.Username, "password": opts.Upstream.Password,
+	} {
+		if next.Proxy[0][key] != want {
+			t.Errorf("first proxy has unexpected %s", key)
+		}
+	}
+	for i, device := range layout.Devices {
+		before, after := prev.Proxy[i], next.Proxy[i+1]
+		if device.Role == RoleFront {
+			if before["dialer-proxy"] != nil || after["dialer-proxy"] != UpstreamProxyName || after["network"] != "h2" ||
+				after["congestion-controller"] != nil || after["bbr-profile"] != nil {
+				t.Errorf("unexpected front transport for %s", device.Name)
+			}
+			continue
+		}
+		for _, key := range []string{"network", "congestion-controller", "bbr-profile", "dialer-proxy"} {
+			if before[key] != after[key] {
+				t.Errorf("%s %s changed from %v to %v", device.Name, key, before[key], after[key])
+			}
+		}
+	}
+	for _, raw := range [][]byte{disabled, enabled} {
+		if _, err := config.Parse(raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func hasPrefix(prefixes []netip.Prefix, cidr string) bool {
 	for _, prefix := range prefixes {
 		if prefix.String() == cidr {

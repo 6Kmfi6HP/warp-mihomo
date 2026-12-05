@@ -17,6 +17,7 @@ services:
       WARP_EXITS_H2: "1"
       WARP_ROTATE: ${WARP_ROTATE:-1h}
       WARP_FALLBACK_REG_URL: ${WARP_FALLBACK_REG_URL:-}
+      WARP_UPSTREAM_SOCKS5: ${WARP_UPSTREAM_SOCKS5:-}
       WARP_MIXED_PORT: ${WARP_MIXED_PORT:-1080}
       SKIP_SYSTEM_IPV6_CHECK: "1"
     # Publish is not WARP_MIXED_PORT. "0" would expand to "0:0" and Compose would reject the service.

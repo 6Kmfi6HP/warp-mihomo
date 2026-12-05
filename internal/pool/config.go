@@ -6,6 +6,13 @@ import (
 	"strings"
 )
 
+type RenderOptions struct {
+	TUN       bool
+	Direct    DirectRules
+	MixedPort int
+	Upstream  UpstreamProxy
+}
+
 // YAML renders a mihomo config without custom bypass rules.
 func YAML(devices []Device, tun bool) ([]byte, error) {
 	return YAMLWithDirect(devices, tun, DirectRules{}, 0)
@@ -34,6 +41,12 @@ func YAMLWithDirect(devices []Device, tun bool, direct DirectRules, mixedPort in
 // mixed HTTP and SOCKS5 listener on every interface, so the host and other
 // containers can dial it the way warp-docker's GOST :1080 does.
 func (layout Layout) YAML(tun bool, direct DirectRules, mixedPort int) ([]byte, error) {
+	return layout.RenderYAML(RenderOptions{TUN: tun, Direct: direct, MixedPort: mixedPort})
+}
+
+// RenderYAML renders the layout with the process's routing options.
+func (layout Layout) RenderYAML(opts RenderOptions) ([]byte, error) {
+	tun, direct, mixedPort := opts.TUN, opts.Direct, opts.MixedPort
 	if mixedPort < 0 || mixedPort > 65535 {
 		return nil, fmt.Errorf("mixed port %d out of range", mixedPort)
 	}
@@ -85,17 +98,31 @@ func (layout Layout) YAML(tun bool, direct DirectRules, mixedPort int) ([]byte, 
 	b.WriteString("    - 1.1.1.1\n")
 	b.WriteString("\n")
 	b.WriteString("proxies:\n")
+	timeout := 5000
+	if u := opts.Upstream; u.Enabled() {
+		b.WriteString("  - name: " + UpstreamProxyName + "\n")
+		b.WriteString("    type: socks5\n")
+		fmt.Fprintf(&b, "    server: %s\n    port: %d\n", strconv.Quote(u.Server), u.Port)
+		b.WriteString("    udp: false\n")
+		if u.Username != "" {
+			fmt.Fprintf(&b, "    username: %s\n", strconv.Quote(u.Username))
+		}
+		if u.Password != "" {
+			fmt.Fprintf(&b, "    password: %s\n", strconv.Quote(u.Password))
+		}
+		timeout = 10000
+	}
 	for _, d := range layout.Devices {
-		if err := writeProxy(&b, d, layout.Exits[d.Name]); err != nil {
+		if err := writeProxy(&b, d, layout.Exits[d.Name], opts.Upstream.Enabled()); err != nil {
 			return nil, err
 		}
 	}
 	b.WriteString("\n")
 	b.WriteString("proxy-groups:\n")
 	for _, group := range layout.GroupNames() {
-		writeLoadBalanceGroup(&b, group, false, layout.FrontPools[group])
+		writeLoadBalanceGroup(&b, group, false, timeout, layout.FrontPools[group])
 	}
-	writeLoadBalanceGroup(&b, PoolName, false, layout.ExitNames())
+	writeLoadBalanceGroup(&b, PoolName, false, timeout, layout.ExitNames())
 	b.WriteString("\n")
 	if tun || len(direct.Domains) > 0 {
 		b.WriteString("rule-providers:\n")
@@ -144,7 +171,7 @@ func (layout Layout) YAML(tun bool, direct DirectRules, mixedPort int) ([]byte, 
 	return []byte(b.String()), nil
 }
 
-func writeLoadBalanceGroup(b *strings.Builder, name string, lazy bool, members []string) {
+func writeLoadBalanceGroup(b *strings.Builder, name string, lazy bool, timeout int, members []string) {
 	b.WriteString("  - name: " + name + "\n")
 	b.WriteString("    type: load-balance\n")
 	b.WriteString("    strategy: round-robin\n")
@@ -152,14 +179,14 @@ func writeLoadBalanceGroup(b *strings.Builder, name string, lazy bool, members [
 	b.WriteString("    url: https://www.gstatic.com/generate_204\n")
 	b.WriteString("    expected-status: \"204\"\n")
 	b.WriteString("    interval: 60\n")
-	b.WriteString("    timeout: 5000\n")
+	fmt.Fprintf(b, "    timeout: %d\n", timeout)
 	b.WriteString("    proxies:\n")
 	for _, name := range members {
 		b.WriteString("      - " + name + "\n")
 	}
 }
 
-func writeProxy(b *strings.Builder, d Device, dialer string) error {
+func writeProxy(b *strings.Builder, d Device, dialer string, upstream bool) error {
 	if d.Name == "" || d.PrivateKey == "" || d.PublicKey == "" || d.Server == "" || d.IP == "" || d.IPv6 == "" || d.Port == 0 {
 		return fmt.Errorf("device %q is incomplete", d.Name)
 	}
@@ -167,6 +194,10 @@ func writeProxy(b *strings.Builder, d Device, dialer string) error {
 		return fmt.Errorf("device %s cannot dial through the front", d.Name)
 	}
 	net := deviceNetwork(d)
+	if upstream && d.Role == RoleFront {
+		dialer = UpstreamProxyName
+		net = NetworkH2
+	}
 	fmt.Fprintf(b, "  - name: %s\n", d.Name)
 	b.WriteString("    type: masque\n")
 	fmt.Fprintf(b, "    server: %s\n", strconv.Quote(d.Server))

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"net"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -150,6 +151,117 @@ func TestStagingIsolatesDialerAndKeepsRoutingMark(t *testing.T) {
 	}
 	if dialer.DefaultRoutingMark.Load() != 0x2023 {
 		t.Fatal("staging rewrote routing mark")
+	}
+}
+
+type closeCountingProxy struct {
+	C.Proxy
+	closed int
+}
+
+func (p *closeCountingProxy) Close() error {
+	p.closed++
+	return p.Proxy.Close()
+}
+
+func TestRollingWithUpstream(t *testing.T) {
+	C.SetHomeDir(t.TempDir())
+	first, err := pool.NewLayout([]pool.Device{
+		mustDev(t, pool.RoleFront, pool.NetworkH3, 0, "old-front", "162.159.198.1", 4443),
+		mustDev(t, pool.RoleExit, pool.NetworkH3, 0, "old-exit", "162.159.198.2", 8443),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	render := func(layout pool.Layout) []byte {
+		t.Helper()
+		raw, err := layout.RenderYAML(pool.RenderOptions{Upstream: pool.UpstreamProxy{Server: "127.0.0.1", Port: 1}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	raw := render(first)
+	cfg, err := config.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upstream := &closeCountingProxy{Proxy: cfg.Proxies[pool.UpstreamProxyName]}
+	cfg.Proxies[pool.UpstreamProxyName] = upstream
+	r, err := Configure(cfg, raw, first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		for _, provider := range r.providers {
+			closeProvider(provider)
+		}
+		tunnel.UpdateProxies(nil, nil)
+	})
+	check := func(proxy C.Proxy, dialer string, exit bool) {
+		t.Helper()
+		tracked, ok := proxy.(*trackedProxy)
+		if !ok || tracked.exit != exit || tracked.ProxyInfo().DialerProxy != dialer {
+			t.Fatalf("expected tracked proxy with dialer %s and exit=%t, got %T", dialer, exit, proxy)
+		}
+	}
+	oldGroup := first.Targets[pool.NetworkH3]
+	check(r.proxies["old-front"], pool.UpstreamProxyName, false)
+	check(r.proxies["old-exit"], oldGroup, true)
+	frontOnly := first.Clone()
+	newGroup := pool.FrontGroupName(pool.NetworkH3, 1)
+	frontOnly.Devices = append(frontOnly.Devices, mustDev(t, pool.RoleFront, pool.NetworkH3, 1, "new-front", "162.159.198.1", 500))
+	frontOnly.Targets[pool.NetworkH3], frontOnly.FrontPools[newGroup] = newGroup, []string{"new-front"}
+	stage := func(layout pool.Layout) *Stage {
+		t.Helper()
+		s, err := r.Stage(render(layout))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(s.Discard)
+		if s.Proxy(pool.UpstreamProxyName) != upstream || s.owned[pool.UpstreamProxyName] != nil {
+			t.Fatal("stage did not reuse the parsed upstream")
+		}
+		return s
+	}
+	discarded := stage(frontOnly)
+	check(discarded.Proxy("new-front"), pool.UpstreamProxyName, false)
+	discarded.Discard()
+	if upstream.closed != 0 {
+		t.Fatal("discard closed the live upstream")
+	}
+	if err := r.Publish(stage(frontOnly), frontOnly.ExitNames(), false); err != nil {
+		t.Fatal(err)
+	}
+	check(r.proxies["new-front"], pool.UpstreamProxyName, false)
+	exitOnly := frontOnly.Clone()
+	exitOnly.Devices = append(exitOnly.Devices, mustDev(t, pool.RoleExit, pool.NetworkH3, 2, "new-exit", "162.159.198.2", 1701))
+	delete(exitOnly.Exits, "old-exit")
+	exitOnly.Exits["new-exit"] = newGroup
+	exitOnly.Compact()
+	s := stage(exitOnly)
+	check(s.Proxy("new-exit"), newGroup, true)
+	if err := r.Publish(s, exitOnly.ExitNames(), true); err != nil {
+		t.Fatal(err)
+	}
+	retired := []string{"old-exit", oldGroup, "old-front"}
+	if dropped := r.Reap(append(slices.Clone(retired), pool.UpstreamProxyName), true); !slices.Equal(dropped, retired) {
+		t.Fatalf("reaped %v, want %v", dropped, retired)
+	}
+	if r.proxies[pool.UpstreamProxyName] != upstream || upstream.closed != 0 {
+		t.Fatal("upstream did not survive reaping")
+	}
+}
+
+func TestCompileRejectsNonStringDialer(t *testing.T) {
+	for _, value := range []string{"42", "null"} {
+		s, err := compile([]byte("proxies:\n  - {name: bad, type: direct, dialer-proxy: "+value+"}\n"), nil)
+		if err == nil {
+			s.Discard()
+			t.Errorf("accepted dialer-proxy: %s", value)
+		} else if !strings.Contains(err.Error(), "dialer-proxy must be a string") {
+			t.Errorf("unexpected validation error: %v", err)
+		}
 	}
 }
 

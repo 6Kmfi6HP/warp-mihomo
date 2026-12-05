@@ -61,6 +61,7 @@ func (s *Stage) Proxy(name string) C.Proxy { return s.proxies[name] }
 // Configure prepares the initial hub config and binds DNS to the persistent
 // routing object. DNS and dialer-proxy do not read mihomo's unlocked map getters.
 func Configure(cfg *config.Config, raw []byte, layout pool.Layout) (*Runtime, error) {
+	// Keep the parsed upstream in base so it is shared by every stage.
 	base := cloneProxies(cfg.Proxies)
 	for _, device := range layout.Devices {
 		delete(base, device.Name)
@@ -120,37 +121,52 @@ func compile(raw []byte, existing map[string]C.Proxy) (_ *Stage, err error) {
 	if err != nil {
 		return nil, err
 	}
+	// An exit may dial a front group already present in the live map.
+	groupNames := make(map[string]bool, len(rawConfig.ProxyGroup))
+	for _, mapping := range rawConfig.ProxyGroup {
+		name, _ := mapping["name"].(string)
+		groupNames[name] = true
+	}
 	s := &Stage{proxies: cloneProxies(existing), providers: make(map[string]P.ProxyProvider), owned: make(map[string]C.Proxy)}
 	defer func() {
 		if err != nil {
 			s.Discard()
 		}
 	}()
-	addProxy := func(mapping map[string]any, dialerName string) error {
+	addProxy := func(mapping map[string]any, dialerName string, exit bool) error {
 		name, _ := mapping["name"].(string)
 		if s.proxies[name] != nil {
 			return nil
 		}
 		dialer := frontDialer{Tunnel: tunnel.Tunnel}
 		if dialerName != "" {
-			group := s.proxies[dialerName]
-			if group == nil {
-				return fmt.Errorf("%s has no front pool %s", name, dialerName)
+			proxy := s.proxies[dialerName]
+			if proxy == nil {
+				return fmt.Errorf("%s has no dialer proxy %s", name, dialerName)
 			}
-			dialer.proxies = map[string]C.Proxy{dialerName: group}
+			dialer.proxies = map[string]C.Proxy{dialerName: proxy}
 		}
 		proxy, err := adapter.ParseProxy(mapping, adapter.WithTunnelForAPI(dialer))
 		if err != nil {
 			return fmt.Errorf("parse %s: %w", name, err)
 		}
-		tracked := &trackedProxy{Proxy: proxy, exit: dialerName != ""}
+		tracked := &trackedProxy{Proxy: proxy, exit: exit}
 		s.owned[name] = tracked
 		s.proxies[name] = tracked
 		return nil
 	}
 	for _, mapping := range rawConfig.Proxy {
-		if mapping["dialer-proxy"] == nil {
-			if err := addProxy(mapping, ""); err != nil {
+		if value, exists := mapping["dialer-proxy"]; !exists {
+			if err := addProxy(mapping, "", false); err != nil {
+				return nil, err
+			}
+		} else if _, ok := value.(string); !ok {
+			return nil, fmt.Errorf("proxy %v: dialer-proxy must be a string", mapping["name"])
+		}
+	}
+	for _, mapping := range rawConfig.Proxy {
+		if dialerName, ok := mapping["dialer-proxy"].(string); ok && !groupNames[dialerName] {
+			if err := addProxy(mapping, dialerName, false); err != nil {
 				return nil, err
 			}
 		}
@@ -169,8 +185,8 @@ func compile(raw []byte, existing map[string]C.Proxy) (_ *Stage, err error) {
 		s.owned[name] = proxy
 	}
 	for _, mapping := range rawConfig.Proxy {
-		if dialerName, ok := mapping["dialer-proxy"].(string); ok {
-			if err := addProxy(mapping, dialerName); err != nil {
+		if dialerName, ok := mapping["dialer-proxy"].(string); ok && groupNames[dialerName] {
+			if err := addProxy(mapping, dialerName, true); err != nil {
 				return nil, err
 			}
 		}
@@ -191,10 +207,14 @@ func (s *Stage) group(name string, exits []string) error {
 
 func makeGroup(name string, exits []string, proxies map[string]C.Proxy) (C.Proxy, P.ProxyProvider, error) {
 	providers := make(map[string]P.ProxyProvider)
+	timeout := 5000
+	if proxies[pool.UpstreamProxyName] != nil {
+		timeout = 10000
+	}
 	group, err := outboundgroup.ParseProxyGroup(map[string]any{
 		"name": name, "type": "load-balance", "strategy": "round-robin",
 		"proxies": exits, "url": TestURL, "expected-status": "204",
-		"interval": 60, "timeout": 5000, "lazy": false,
+		"interval": 60, "timeout": timeout, "lazy": false,
 	}, proxies, providers, nil, nil)
 	if err != nil {
 		return nil, nil, err
@@ -295,6 +315,9 @@ func (r *Runtime) Reap(names []string, force bool) []string {
 	providers := maps.Clone(r.providers)
 	var dropped []string
 	for _, name := range names {
+		if name == pool.UpstreamProxyName {
+			continue
+		}
 		proxy := proxies[name]
 		active, dialing := r.route.exitUse(name)
 		if active || (dialing && !force) {
